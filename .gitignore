@@ -29,3 +29,7 @@ __pycache__/
 .idea/
 *.swp
 *~
+
+# Generated FG-Lab smoke datasets and reports
+fg_lab/quality_smoke/
+fg_lab/quality_reports/
