@@ -1838,6 +1838,7 @@ namespace gamescope
             UpdateVRRRefreshRate();
         }
 
+        FgTelemetryRecordWaylandPresented( ulTime, uFlags );
         GetVBlankTimer().MarkVBlank( ulTime, true );
         wp_presentation_feedback_destroy( pFeedback );
 

@@ -1,0 +1,601 @@
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -1,6 +1,18 @@
+-// FG-Lab Phase A: Standalone headless Vulkan compute runner (no display, no window).
+-// Executes Gamescope's EXACT production SPIR-V shaders (cs_framegen_luma, cs_framegen_pyramid,
+-// cs_framegen_flow, cs_framegen / cs_framegen_fp16) in the exact production pass order,
+-// records per-pass Vulkan GPU timestamps, and writes a lossless PNG + JSON report.
++// FG-Lab Phase A (Fixed): Standalone headless Vulkan 1.2 compute runner (no display/WSI).
++// Executes Gamescope's EXACT production SPIR-V shaders in exact production pass order.
++//
++// Production Sampler State Table (mirrored from src/rendervulkan.cpp):
++//   Pass 1A (cs_framegen_luma):    slot 0 (history)        = LINEAR (UNORM / srgbView raw bytes)
++//   Pass 1A-Pyr (cs_framegen_pyr): slot 0 (luma / luma8)   = LINEAR (RG8_UNORM)
++//   Pass 1B (cs_framegen_flow):    slots 0..1 (luma 1/4)   = LINEAR (bilinear luma; shader uses texelFetch for Census)
++//                                  slot 2 (prevFlow)       = LINEAR (RGBA16F)
++//                                  slots 3..4 (luma 1/8)   = LINEAR (RG8_UNORM)
++//                                  slots 5..6 (luma 1/16)  = LINEAR (RG8_UNORM)
++//   Pass 2 (cs_framegen[_fp16]):   slots 0..1 (prev/curr)  = LINEAR (UNORM raw bytes)
++//                                  slot 2 (flowOut)        = LINEAR (RGBA16F; shader uses texelFetch for Best-of-4)
++//
++// --dump-intermediates <prefix> writes <prefix>_flow_conf_occl.npy (NumPy v1.0, dtype='<f2' float16, shape=(fH, fW, 4)):
++//   ch 0: flow_x (full-resolution pixels), ch 1: flow_y (full-resolution pixels),
++//   ch 2: confidence [0.0..1.0],           ch 3: occlusion [0.0..1.0].
+ 
+ #include <vulkan/vulkan.h>
+@@ -84,9 +96,6 @@
+     b.size = sz;
+     VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+-    ci.size = sz;
+-    ci.usage = usage;
+-    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    ci.size = sz; ci.usage = usage; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+     VK_CHECK(vkCreateBuffer(dev, &ci, nullptr, &b.buf));
+-
+     VkMemoryRequirements req{};
+     vkGetBufferMemoryRequirements(dev, b.buf, &req);
+@@ -106,15 +115,9 @@
+     r.w = w; r.h = h; r.fmt = fmt;
+     VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+-    ci.imageType = type;
+-    ci.format = fmt;
++    ci.imageType = type; ci.format = fmt;
+     ci.extent = { w, (type == VK_IMAGE_TYPE_1D) ? 1u : h, 1u };
+-    ci.mipLevels = 1;
+-    ci.arrayLayers = 1;
+-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+-    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+-    ci.usage = usage;
+-    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     VK_CHECK(vkCreateImage(dev, &ci, nullptr, &r.image));
+-
+     VkMemoryRequirements req{};
+     vkGetImageMemoryRequirements(dev, r.image, &req);
+@@ -124,5 +127,4 @@
+     VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &r.mem));
+     VK_CHECK(vkBindImageMemory(dev, r.image, r.mem, 0));
+-
+     VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+     vi.image = r.image;
+@@ -149,15 +151,10 @@
+ {
+     VkShaderModuleCreateInfo smci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+-    smci.codeSize = bytes;
+-    smci.pCode = spirv;
++    smci.codeSize = bytes; smci.pCode = spirv;
+     VkShaderModule mod = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateShaderModule(dev, &smci, nullptr, &mod));
+-
+     VkComputePipelineCreateInfo pci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+     pci.layout = layout;
+-    pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+-    pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+-    pci.stage.module = mod;
+-    pci.stage.pName = "main";
++    pci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr };
+     VkPipeline pipe = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
+@@ -166,9 +163,27 @@
+ }
+ 
++static void writeNpyFloat16RGBA(const std::string &path, uint32_t h, uint32_t w, const void *rgba16fData, size_t dataBytes)
++{
++    FILE *f = fopen(path.c_str(), "wb");
++    if (!f) { fprintf(stderr, "Failed to write %s\n", path.c_str()); return; }
++    std::string dict = "{'descr': '<f2', 'fortran_order': False, 'shape': (" + std::to_string(h) + ", " + std::to_string(w) + ", 4), }";
++    while ((10 + dict.size() + 1) % 64 != 0) dict.push_back(' ');
++    dict.push_back('\n');
++    uint16_t hlen = uint16_t(dict.size());
++    const uint8_t magic[8] = { 0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0 };
++    fwrite(magic, 1, 8, f);
++    fwrite(&hlen, 2, 1, f);
++    fwrite(dict.data(), 1, dict.size(), f);
++    fwrite(rgba16fData, 1, dataBytes, f);
++    fclose(f);
++}
++
+ static uint32_t divUp(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+ 
+ int main(int argc, char **argv)
+ {
++    std::vector<std::string> frames;
+     const char *prevPath = nullptr, *currPath = nullptr, *outPath = nullptr;
++    const char *outDir = nullptr, *dumpPrefix = nullptr;
+     float alpha = 0.5f, sceneCut = 0.18f, flowScale = 1.0f, sharpness = 0.0f;
+     uint32_t mode = 3u, flowDiv = 4u, debugMode = 0u;
+@@ -179,4 +194,9 @@
+         else if (strcmp(argv[i], "--curr") == 0 && i + 1 < argc) currPath = argv[++i];
+         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
++        else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) outDir = argv[++i];
++        else if (strcmp(argv[i], "--dump-intermediates") == 0 && i + 1 < argc) dumpPrefix = argv[++i];
++        else if (strcmp(argv[i], "--frames") == 0) {
++            while (i + 1 < argc && argv[i + 1][0] != '-') frames.emplace_back(argv[++i]);
++        }
+         else if (strcmp(argv[i], "--alpha") == 0 && i + 1 < argc) alpha = std::strtof(argv[++i], nullptr);
+         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = uint32_t(std::atoi(argv[++i]));
+@@ -188,16 +208,17 @@
+         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
+     }
+-    if (!prevPath || !currPath || !outPath) {
+-        fprintf(stderr, "Usage: %s --prev prev.png --curr curr.png --out out.png [--alpha 0.5] [--mode 3] [--flow-div 4]\n", argv[0]);
++
++    if (frames.empty() && prevPath && currPath) {
++        frames.emplace_back(prevPath);
++        frames.emplace_back(currPath);
++    }
++    if (frames.size() < 2 || (!outPath && !outDir)) {
++        fprintf(stderr, "Usage: %s --prev p.png --curr c.png --out o.png | --frames f0.png f1.png ... --out-dir dir [--dump-intermediates prefix]\n", argv[0]);
+         return 2;
+     }
+ 
+-    int w0 = 0, h0 = 0, c0 = 0, w1 = 0, h1 = 0, c1 = 0;
+-    uint8_t *pxPrev = stbi_load(prevPath, &w0, &h0, &c0, 4);
+-    uint8_t *pxCurr = stbi_load(currPath, &w1, &h1, &c1, 4);
+-    if (!pxPrev || !pxCurr || w0 != w1 || h0 != h1) {
+-        fprintf(stderr, "Failed to load matching prev/curr images (%dx%d vs %dx%d)\n", w0, h0, w1, h1);
+-        return 1;
+-    }
++    int w0 = 0, h0 = 0, c0 = 0;
++    uint8_t *firstPx = stbi_load(frames[0].c_str(), &w0, &h0, &c0, 4);
++    if (!firstPx) { fprintf(stderr, "Failed to load %s\n", frames[0].c_str()); return 1; }
+     const uint32_t W = uint32_t(w0), H = uint32_t(h0);
+     const uint32_t fW = std::max(1u, divUp(W, flowDiv)), fH = std::max(1u, divUp(H, flowDiv));
+@@ -205,10 +226,6 @@
+     const uint32_t l16W = std::max(1u, divUp(l8W, 2u)), l16H = std::max(1u, divUp(l8H, 2u));
+ 
+-    // 1. Headless Vulkan 1.2 instance & device (compute queue only, no display/WSI)
+-    VkApplicationInfo appInfo{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
+-    appInfo.pApplicationName = "fg_headless_runner";
+-    appInfo.apiVersion = VK_API_VERSION_1_2;
+-    VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+-    ici.pApplicationInfo = &appInfo;
++    VkApplicationInfo appInfo{ VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "fg_headless_runner", 1, nullptr, 0, VK_API_VERSION_1_2 };
++    VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &appInfo };
+     VkInstance instance = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+@@ -232,21 +249,14 @@
+     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qCount, qProps.data());
+     uint32_t qFam = 0;
+-    for (uint32_t i = 0; i < qCount; i++) {
++    for (uint32_t i = 0; i < qCount; i++)
+         if (qProps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qFam = i; break; }
+-    }
+ 
+     float qPrio = 1.0f;
+-    VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+-    qci.queueFamilyIndex = qFam; qci.queueCount = 1; qci.pQueuePriorities = &qPrio;
+-
++    VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qFam, 1, &qPrio };
+     VkPhysicalDeviceVulkan12Features en12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+-    en12.shaderFloat16 = bFp16;
+-    en12.scalarBlockLayout = VK_TRUE;
++    en12.shaderFloat16 = bFp16; en12.scalarBlockLayout = VK_TRUE;
+     VkPhysicalDeviceFeatures2 en2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &en12 };
+-    en2.features.shaderInt16 = bFp16;
+-    en2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+-
+-    VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en2 };
+-    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
++    en2.features.shaderInt16 = bFp16; en2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
++    VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en2, 0, 1, &qci };
+     VkDevice dev = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
+@@ -254,5 +264,4 @@
+     vkGetDeviceQueue(dev, qFam, 0, &queue);
+ 
+-    // 2. Descriptor set layout matching src/shaders/descriptor_set.h exactly
+     VkDescriptorSetLayoutBinding bindings[7]{};
+     bindings[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+@@ -263,83 +272,56 @@
+     bindings[5] = { 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VKR_LUT3D_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+     bindings[6] = { 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VKR_LUT3D_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+-
+-    VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+-    dslci.bindingCount = 7; dslci.pBindings = bindings;
++    VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, bindings };
+     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
+-
+-    VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+-    plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
++    VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl };
+     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+     VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeLayout));
+ 
+-    VkPipeline pLuma    = makeComputePipeline(dev, pipeLayout, cs_framegen_luma, sizeof(cs_framegen_luma));
+-    VkPipeline pPyr     = makeComputePipeline(dev, pipeLayout, cs_framegen_pyramid, sizeof(cs_framegen_pyramid));
+-    VkPipeline pFlow    = makeComputePipeline(dev, pipeLayout, cs_framegen_flow, sizeof(cs_framegen_flow));
+-    VkPipeline pWarp    = bFp16
++    VkPipeline pLuma = makeComputePipeline(dev, pipeLayout, cs_framegen_luma, sizeof(cs_framegen_luma));
++    VkPipeline pPyr  = makeComputePipeline(dev, pipeLayout, cs_framegen_pyramid, sizeof(cs_framegen_pyramid));
++    VkPipeline pFlow = makeComputePipeline(dev, pipeLayout, cs_framegen_flow, sizeof(cs_framegen_flow));
++    VkPipeline pWarp = bFp16
+         ? makeComputePipeline(dev, pipeLayout, cs_framegen_fp16, sizeof(cs_framegen_fp16))
+         : makeComputePipeline(dev, pipeLayout, cs_framegen, sizeof(cs_framegen));
+ 
+-    // 3. Allocate images (exact production formats) + staging + 8 per-pass UBOs
+     const VkImageUsageFlags rwUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+-    ImageRes imgPrev   = createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage);
+-    ImageRes imgCurr   = createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage);
+-    ImageRes imgOut    = createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage);
++    ImageRes imgHist[2]   = { createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage), createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage) };
++    ImageRes imgOut       = createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage);
+     ImageRes imgLuma[2]   = { createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage) };
+     ImageRes imgLuma8[2]  = { createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage) };
+     ImageRes imgLuma16[2] = { createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage) };
+-    ImageRes imgFlowPrev  = createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage);
+-    ImageRes imgFlowOut   = createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage);
+-    ImageRes dummy1D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_TYPE_1D);
+-    ImageRes dummy3D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_TYPE_3D);
++    ImageRes imgFlow[2]   = { createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) };
++    ImageRes dummy1D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_1D);
++    ImageRes dummy3D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_3D);
+ 
+     const VkDeviceSize frameBytes = VkDeviceSize(W) * H * 4;
+-    BufRes stgPrev = createBuf(dev, phys, frameBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+-    BufRes stgCurr = createBuf(dev, phys, frameBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    const VkDeviceSize flowBytes  = VkDeviceSize(fW) * fH * 8; // RGBA16F = 8 B/px
++    BufRes stgIn   = createBuf(dev, phys, frameBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+     BufRes stgOut  = createBuf(dev, phys, frameBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+-    std::memcpy(stgPrev.mapped, pxPrev, frameBytes);
+-    std::memcpy(stgCurr.mapped, pxCurr, frameBytes);
+-    stbi_image_free(pxPrev);
+-    stbi_image_free(pxCurr);
+-
+-    constexpr uint32_t kPassCount = 8;
+-    BufRes ubos[kPassCount];
+-    for (uint32_t i = 0; i < kPassCount; i++)
++    BufRes stgFlow = createBuf(dev, phys, flowBytes,  VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++
++    constexpr uint32_t kSlots = 5; // luma, pyr8, pyr16, flow, warp (updated per pair)
++    BufRes ubos[kSlots];
++    for (uint32_t i = 0; i < kSlots; i++)
+         ubos[i] = createBuf(dev, phys, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+-
+-    LumaPush_t lp0{ fW, fH, W, H }, lp8{ l8W, l8H, fW, fH }, lp16{ l16W, l16H, l8W, l8H };
+-    FlowPush_t fp{ fW, fH, W, H, sceneCut, flowScale, flowDiv, 0u };
+-    WarpPush_t wp{ W, H, mode, alpha, sceneCut, flowScale, debugMode, sharpness, 0.0f, 0.0f, {0,0,0,0} };
+-    std::memcpy(ubos[0].mapped, &lp0, sizeof(lp0));
+-    std::memcpy(ubos[1].mapped, &lp8, sizeof(lp8));
+-    std::memcpy(ubos[2].mapped, &lp16, sizeof(lp16));
+-    std::memcpy(ubos[3].mapped, &lp0, sizeof(lp0));
+-    std::memcpy(ubos[4].mapped, &lp8, sizeof(lp8));
+-    std::memcpy(ubos[5].mapped, &lp16, sizeof(lp16));
+-    std::memcpy(ubos[6].mapped, &fp, sizeof(fp));
+-    std::memcpy(ubos[7].mapped, &wp, sizeof(wp));
+ 
+     VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+     sci.magFilter = VK_FILTER_LINEAR; sci.minFilter = VK_FILTER_LINEAR;
+-    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+-    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+-    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+     VkSampler sampLinear = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &sampLinear));
+ 
+     VkDescriptorPoolSize poolSizes[3] = {
+-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kPassCount },
+-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kPassCount * 2 },
+-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPassCount * (VKR_SAMPLER_SLOTS * 2 + VKR_LUT3D_COUNT * 2) },
++        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSlots },
++        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlots * 2 },
++        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSlots * (VKR_SAMPLER_SLOTS * 2 + VKR_LUT3D_COUNT * 2) },
+     };
+-    VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+-    dpci.maxSets = kPassCount; dpci.poolSizeCount = 3; dpci.pPoolSizes = poolSizes;
++    VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSlots, 3, poolSizes };
+     VkDescriptorPool dpool = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool));
+-
+-    std::vector<VkDescriptorSetLayout> dsls(kPassCount, dsl);
+-    VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+-    dsai.descriptorPool = dpool; dsai.descriptorSetCount = kPassCount; dsai.pSetLayouts = dsls.data();
+-    VkDescriptorSet dsets[kPassCount];
++    std::vector<VkDescriptorSetLayout> dsls(kSlots, dsl);
++    VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, kSlots, dsls.data() };
++    VkDescriptorSet dsets[kSlots];
+     VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
+ 
+@@ -349,8 +331,7 @@
+         VkDescriptorImageInfo sampInfos[VKR_SAMPLER_SLOTS]{};
+         for (uint32_t i = 0; i < VKR_SAMPLER_SLOTS; i++)
+-            sampInfos[i] = { sampLinear, (i < samplers.size()) ? samplers[i] : imgPrev.view, VK_IMAGE_LAYOUT_GENERAL };
++            sampInfos[i] = { sampLinear, (i < samplers.size()) ? samplers[i] : imgHist[0].view, VK_IMAGE_LAYOUT_GENERAL };
+         VkDescriptorImageInfo lut1[VKR_LUT3D_COUNT] = { { sampLinear, dummy1D.view, VK_IMAGE_LAYOUT_GENERAL }, { sampLinear, dummy1D.view, VK_IMAGE_LAYOUT_GENERAL } };
+         VkDescriptorImageInfo lut3[VKR_LUT3D_COUNT] = { { sampLinear, dummy3D.view, VK_IMAGE_LAYOUT_GENERAL }, { sampLinear, dummy3D.view, VK_IMAGE_LAYOUT_GENERAL } };
+-
+         VkWriteDescriptorSet w[7]{};
+         w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[idx], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr };
+@@ -364,54 +345,65 @@
+     };
+ 
+-    writeSet(0, imgLuma[0].view, { imgPrev.view });
+-    writeSet(1, imgLuma8[0].view, { imgLuma[0].view });
+-    writeSet(2, imgLuma16[0].view, { imgLuma8[0].view });
+-    writeSet(3, imgLuma[1].view, { imgCurr.view });
+-    writeSet(4, imgLuma8[1].view, { imgLuma[1].view });
+-    writeSet(5, imgLuma16[1].view, { imgLuma8[1].view });
+-    writeSet(6, imgFlowOut.view, { imgLuma[0].view, imgLuma[1].view, imgFlowPrev.view, imgLuma8[0].view, imgLuma8[1].view, imgLuma16[0].view, imgLuma16[1].view });
+-    writeSet(7, imgOut.view, { imgPrev.view, imgCurr.view, imgFlowOut.view });
+-
+-    VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+-    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 6;
++    VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 5, 0 };
+     VkQueryPool qpool = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &qpool));
+ 
+-    VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+-    cpci.queueFamilyIndex = qFam; cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qFam };
+     VkCommandPool cpool = VK_NULL_HANDLE;
+     VK_CHECK(vkCreateCommandPool(dev, &cpci, nullptr, &cpool));
+-    VkCommandBufferAllocateInfo cbai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+-    cbai.commandPool = cpool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
++    VkCommandBufferAllocateInfo cbai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+     VkCommandBuffer cmd = VK_NULL_HANDLE;
+     VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
+ 
+-    auto runOnce = [&](bool uploadInputs, bool readbackOut) {
++    auto submitCmd = [&]() {
++        VK_CHECK(vkEndCommandBuffer(cmd));
++        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd };
++        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
++        VK_CHECK(vkQueueWaitIdle(queue));
++    };
++
++    auto memBarrier = [&]() {
++        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++    };
++
++    // Phase A Fix #2: Transition and vkCmdClearColorImage ALL intermediate images to 0 before first run!
++    {
+         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+         VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+-        if (uploadInputs) {
+-            VkImage allImgs[] = { imgPrev.image, imgCurr.image, imgOut.image, imgLuma[0].image, imgLuma[1].image,
+-                imgLuma8[0].image, imgLuma8[1].image, imgLuma16[0].image, imgLuma16[1].image,
+-                imgFlowPrev.image, imgFlowOut.image, dummy1D.image, dummy3D.image };
+-            for (VkImage im : allImgs)
+-                barrierImg(cmd, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-            VkBufferImageCopy reg{};
+-            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+-            reg.imageExtent = { W, H, 1 };
+-            vkCmdCopyBufferToImage(cmd, stgPrev.buf, imgPrev.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+-            vkCmdCopyBufferToImage(cmd, stgCurr.buf, imgCurr.image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+-            barrierImg(cmd, imgPrev.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-            barrierImg(cmd, imgCurr.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-        }
+-
+-        auto memBarrier = [&]() {
+-            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+-        };
+-
+-        vkCmdResetQueryPool(cmd, qpool, 0, 6);
++        VkImage allImgs[] = { imgHist[0].image, imgHist[1].image, imgOut.image,
++            imgLuma[0].image, imgLuma[1].image, imgLuma8[0].image, imgLuma8[1].image,
++            imgLuma16[0].image, imgLuma16[1].image, imgFlow[0].image, imgFlow[1].image,
++            dummy1D.image, dummy3D.image };
++        VkClearColorValue zero{{ 0.0f, 0.0f, 0.0f, 0.0f }};
++        VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++        for (VkImage im : allImgs) {
++            barrierImg(cmd, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++            vkCmdClearColorImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
++            barrierImg(cmd, im, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
++        }
++        submitCmd();
++    }
++
++    LumaPush_t lp0{ fW, fH, W, H }, lp8{ l8W, l8H, fW, fH }, lp16{ l16W, l16H, l8W, l8H };
++    std::memcpy(ubos[0].mapped, &lp0, sizeof(lp0));
++    std::memcpy(ubos[1].mapped, &lp8, sizeof(lp8));
++    std::memcpy(ubos[2].mapped, &lp16, sizeof(lp16));
++
++    // Helper: upload a frame to slot `hIdx` and build its 3-level pyramid (1/4 -> 1/8 -> 1/16)
++    auto ingestFrame = [&](uint32_t hIdx, const uint8_t *rgba) -> double {
++        std::memcpy(stgIn.mapped, rgba, frameBytes);
++        writeSet(0, imgLuma[hIdx].view,   { imgHist[hIdx].view });
++        writeSet(1, imgLuma8[hIdx].view,  { imgLuma[hIdx].view });
++        writeSet(2, imgLuma16[hIdx].view, { imgLuma8[hIdx].view });
++
++        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++        VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
++        VkBufferImageCopy reg{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { W, H, 1 } };
++        vkCmdCopyBufferToImage(cmd, stgIn.buf, imgHist[hIdx].image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
++        barrierImg(cmd, imgHist[hIdx].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++        vkCmdResetQueryPool(cmd, qpool, 0, 2);
+         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 0);
+-
+-        // Prev pyramid
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pLuma);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[0], 0, nullptr);
+@@ -423,55 +415,112 @@
+         vkCmdDispatch(cmd, divUp(l16W, 8), divUp(l16H, 8), 1); memBarrier();
+         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
+-
+-        // Curr pyramid
+-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pLuma);
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[3], 0, nullptr);
+-        vkCmdDispatch(cmd, divUp(fW, 8), divUp(fH, 8), 1); memBarrier();
+-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pPyr);
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[4], 0, nullptr);
+-        vkCmdDispatch(cmd, divUp(l8W, 8), divUp(l8H, 8), 1); memBarrier();
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[5], 0, nullptr);
+-        vkCmdDispatch(cmd, divUp(l16W, 8), divUp(l16H, 8), 1); memBarrier();
+-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 2);
+-
+-        // Flow pass
+-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pFlow);
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[6], 0, nullptr);
+-        vkCmdDispatch(cmd, divUp(fW, 8), divUp(fH, 8), 1); memBarrier();
+-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 3);
+-
+-        // Warp pass
+-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pWarp);
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[7], 0, nullptr);
+-        vkCmdDispatch(cmd, divUp(W, 8), divUp(H, 8), 1);
+-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 4);
+-
+-        if (readbackOut) {
+-            barrierImg(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-            VkBufferImageCopy reg{};
+-            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+-            reg.imageExtent = { W, H, 1 };
+-            vkCmdCopyImageToBuffer(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, stgOut.buf, 1, &reg);
+-        }
+-
+-        VK_CHECK(vkEndCommandBuffer(cmd));
+-        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+-        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+-        VK_CHECK(vkQueueWaitIdle(queue));
++        submitCmd();
++
++        uint64_t ts[2]{};
++        VK_CHECK(vkGetQueryPoolResults(dev, qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++        return double(ts[1] - ts[0]) * double(devProps.limits.timestampPeriod) / 1e6;
+     };
+ 
+-    for (int i = 0; i < warmup; i++) runOnce(i == 0, false);
+-    runOnce(warmup == 0, true);
+-
+-    uint64_t ts[5]{};
+-    VK_CHECK(vkGetQueryPoolResults(dev, qpool, 0, 5, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+-    const double nsPerTick = double(devProps.limits.timestampPeriod);
+-    auto ms = [&](int a, int b) { return double(ts[b] - ts[a]) * nsPerTick / 1e6; };
+-
+-    stbi_write_png(outPath, int(W), int(H), 4, stgOut.mapped, int(W * 4));
+-    printf("{\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"fp16\":%s,\"pass_ms\":{\"luma_pyr_prev\":%.4f,\"luma_pyr_curr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f}}\n",
+-        devProps.deviceName, W, H, alpha, mode, flowDiv, bFp16 ? "true" : "false",
+-        ms(0,1), ms(1,2), ms(2,3), ms(3,4), ms(0,4));
++    // Ingest frame 0 into history[0]
++    double prevPyrMs = ingestFrame(0, firstPx);
++    stbi_image_free(firstPx);
++
++    uint32_t currHistIdx = 0;
++    uint32_t currFlowIdx = 0;
++    bool hasPrevFlow = false;
++
++    // Phase A Fix #1: Sequence mode carrying previous pyramid & flow across pairs!
++    for (size_t fi = 1; fi < frames.size(); fi++) {
++        int fw = 0, fh = 0, fc = 0;
++        uint8_t *px = stbi_load(frames[fi].c_str(), &fw, &fh, &fc, 4);
++        if (!px || uint32_t(fw) != W || uint32_t(fh) != H) {
++            fprintf(stderr, "Frame size mismatch at %s\n", frames[fi].c_str());
++            return 1;
++        }
++        uint32_t prevHistIdx = currHistIdx;
++        uint32_t nextHistIdx = currHistIdx ^ 1u;
++        double currPyrMs = ingestFrame(nextHistIdx, px);
++        stbi_image_free(px);
++        currHistIdx = nextHistIdx;
++
++        uint32_t prevFlowIdx = currFlowIdx;
++        uint32_t dstFlowIdx  = currFlowIdx ^ 1u;
++
++        FlowPush_t fp{ fW, fH, W, H, sceneCut, flowScale, flowDiv, hasPrevFlow ? 1u : 0u };
++        WarpPush_t wp{ W, H, mode, alpha, sceneCut, flowScale, debugMode, sharpness, 0.0f, 0.0f, {0,0,0,0} };
++        std::memcpy(ubos[3].mapped, &fp, sizeof(fp));
++        std::memcpy(ubos[4].mapped, &wp, sizeof(wp));
++
++        writeSet(3, imgFlow[dstFlowIdx].view, { imgLuma[prevHistIdx].view, imgLuma[currHistIdx].view, imgFlow[prevFlowIdx].view,
++            imgLuma8[prevHistIdx].view, imgLuma8[currHistIdx].view, imgLuma16[prevHistIdx].view, imgLuma16[currHistIdx].view });
++        writeSet(4, imgOut.view, { imgHist[prevHistIdx].view, imgHist[currHistIdx].view, imgFlow[dstFlowIdx].view });
++
++        int runs = (fi == 1 ? warmup : 0) + 1;
++        uint64_t ts[3]{};
++        for (int r = 0; r < runs; r++) {
++            bool isFinal = (r == runs - 1);
++            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++            VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
++            vkCmdResetQueryPool(cmd, qpool, 0, 3);
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 0);
++            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pFlow);
++            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[3], 0, nullptr);
++            vkCmdDispatch(cmd, divUp(fW, 8), divUp(fH, 8), 1); memBarrier();
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
++            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pWarp);
++            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dsets[4], 0, nullptr);
++            vkCmdDispatch(cmd, divUp(W, 8), divUp(H, 8), 1);
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 2);
++
++            if (isFinal) {
++                barrierImg(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++                VkBufferImageCopy regOut{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { W, H, 1 } };
++                vkCmdCopyImageToBuffer(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, stgOut.buf, 1, &regOut);
++                if (dumpPrefix) {
++                    barrierImg(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++                    VkBufferImageCopy regFlow{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { fW, fH, 1 } };
++                    vkCmdCopyImageToBuffer(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, stgFlow.buf, 1, &regFlow);
++                }
++            }
++            submitCmd();
++        }
++        VK_CHECK(vkGetQueryPoolResults(dev, qpool, 0, 3, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++        const double ns = double(devProps.limits.timestampPeriod);
++        double flowMs = double(ts[1] - ts[0]) * ns / 1e6;
++        double warpMs = double(ts[2] - ts[1]) * ns / 1e6;
++
++        currFlowIdx = dstFlowIdx;
++        hasPrevFlow = true;
++
++        std::string frameOutPng;
++        if (outDir) {
++            char buf[512];
++            snprintf(buf, sizeof(buf), "%s/out_%04zu.png", outDir, fi - 1);
++            frameOutPng = buf;
++        } else {
++            frameOutPng = outPath;
++        }
++        stbi_write_png(frameOutPng.c_str(), int(W), int(H), 4, stgOut.mapped, int(W * 4));
++
++        if (dumpPrefix) {
++            char npyBuf[512];
++            if (frames.size() > 2) snprintf(npyBuf, sizeof(npyBuf), "%s_%04zu_flow_conf_occl.npy", dumpPrefix, fi - 1);
++            else snprintf(npyBuf, sizeof(npyBuf), "%s_flow_conf_occl.npy", dumpPrefix);
++            writeNpyFloat16RGBA(npyBuf, fH, fW, stgFlow.mapped, size_t(flowBytes));
++        }
++
++        char jsonLine[1024];
++        snprintf(jsonLine, sizeof(jsonLine),
++            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f}}",
++            fi - 1, devProps.deviceName, W, H, alpha, mode, flowDiv, (fi > 1) ? "true" : "false", bFp16 ? "true" : "false",
++            currPyrMs, flowMs, warpMs, currPyrMs + flowMs + warpMs);
++        printf("%s\n", jsonLine);
++        if (outDir) {
++            char jpath[512];
++            snprintf(jpath, sizeof(jpath), "%s/out_%04zu.json", outDir, fi - 1);
++            if (FILE *jf = fopen(jpath, "w")) { fprintf(jf, "%s\n", jsonLine); fclose(jf); }
++        }
++        (void)prevPyrMs;
++    }
+ 
+     vkDeviceWaitIdle(dev);
+
+--- a/fg_lab/test_golden.py
++++ b/fg_lab/test_golden.py
+@@ -87,10 +87,16 @@
+         return 1
+ 
+-    golden_p = wdir / "golden_ref.png"
+-    if args.init_golden or not golden_p.exists():
++    dev_slug = "".join(c if c.isalnum() else "_" for c in rep1["device"]).strip("_")
++    dev_dir = wdir / dev_slug
++    dev_dir.mkdir(parents=True, exist_ok=True)
++    golden_p = dev_dir / "golden_ref.png"
++    if args.init_golden:
+         golden_p.write_bytes(out1.read_bytes())
+-        (wdir / "golden_sha256.txt").write_text(sha256_file(golden_p) + "\n")
+-        print(f"[GOLDEN INIT] Saved {golden_p} (sha256={sha256_file(golden_p)[:16]}...)")
++        (dev_dir / "golden_sha256.txt").write_text(sha256_file(golden_p) + "\n")
++        print(f"[GOLDEN INIT] Saved {golden_p} (device={rep1['device']}, sha256={sha256_file(golden_p)[:16]}...)")
+         return 0
++    if not golden_p.exists():
++        print(f"FAIL: Golden reference missing at {golden_p}. Run with --init-golden first.", file=sys.stderr)
++        return 2
+ 
+     gimg = cv2.imread(str(golden_p), cv2.IMREAD_UNCHANGED)

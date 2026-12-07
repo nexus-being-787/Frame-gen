@@ -1,0 +1,302 @@
+diff --git a/fg_lab/CAMTURN_PHASE1_2_RESULTS_TEMPLATE.md b/fg_lab/CAMTURN_PHASE1_2_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..292159e
+--- /dev/null
++++ b/fg_lab/CAMTURN_PHASE1_2_RESULTS_TEMPLATE.md
+@@ -0,0 +1,16 @@
++# Camera-Turn Robustness — Phase 1.2 Real Hardware Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **Patch:** `fg_lab/camturn_phase1_2.patch`
++
++## 1. Patch, Unit Test & Build
++- `git apply --check fg_lab/camturn_phase1_2.patch`: `<PASS / FAIL>`
++- `/tmp/test_flow_hist_unit` output:
++```text
++<paste output>
++```
++- `ninja -C build-alderlake src/gamescope src/fg_headless_runner`: `<PASS / FAIL>`
++
++## 2. Ready for Phase 2?
++- [ ] Log-spaced 0..512+ px histogram unit test passed
++- [ ] Proceed to **Phase 2** (global-motion estimation, compensated scene-cut discrimination, global-motion fallback, dynamic search/prior, temporal flow stabilization)
+diff --git a/fg_lab/CAMTURN_PHASE1_2_VERIFY.md b/fg_lab/CAMTURN_PHASE1_2_VERIFY.md
+new file mode 100644
+index 0000000..0bdd8d7
+--- /dev/null
++++ b/fg_lab/CAMTURN_PHASE1_2_VERIFY.md
+@@ -0,0 +1,31 @@
++# Camera-Turn Robustness — Phase 1.2 Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/camturn_phase1_2.patch` on top of `fg_lab/camturn_phase1_1.patch`.
++
++> Note: Phase 1.2 modifies C++ only (no GLSL shaders changed).
++
++## 1. Apply patch & run the 100–300 px / >512 px log-histogram unit test
++```bash
++git apply --check fg_lab/camturn_phase1_2.patch
++git apply fg_lab/camturn_phase1_2.patch
++g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread -I. fg_lab/test_flow_hist_unit.cpp -o /tmp/test_flow_hist_unit
++/tmp/test_flow_hist_unit
++```
++**Pass criteria:**
++- `git apply --check` exits `0`.
++- `/tmp/test_flow_hist_unit` exits `0` and reports `p50~120`, `p95~240`, `p99~300`, `saturated=10` (within 5%), plus measured per-call µs on `320×200` RGBA16F.
++
++## 2. Rebuild `gamescope` & `fg_headless_runner`
++```bash
++ninja -C build-alderlake src/gamescope src/fg_headless_runner
++```
++**Pass criteria:**
++- Compiles cleanly with zero errors.
++
++## 3. Audit note: `m_auxTarget` binding in `CVulkanCmdBuffer::dispatch()`
++- `SHADER_TYPE_FRAMEGEN_FLOW` has a single dispatch site in `src/rendervulkan.cpp` (`frameGenFlow[uDstFlowIdx]` is `DRM_FORMAT_ABGR16161616F`, so `!m_target->isYcbcr()` is always true).
++- `CVulkanCmdBuffer::dispatch()` now:
++  1. Calls `prepareDestImage(m_auxTarget)` before `insertBarrier()`.
++  2. Binds `m_auxTarget->linearView() ? m_auxTarget->linearView() : m_auxTarget->srgbView()` to `targetDescriptors[1]` (binding 2 / `dst_chroma`).
++  3. Calls `if (m_auxTarget) markDirty(m_auxTarget);` after `CmdDispatch` so subsequent readback/barrier tracking sees the write.
++- `fg_headless_runner.cpp` emits `"flow_mag_saturated"` in `flow_stats` JSON alongside `flow_mag_p50/p95/p99`.
+diff --git a/fg_lab/fg_headless_runner.cpp b/fg_lab/fg_headless_runner.cpp
+index fce4895..beb02b8 100644
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -546,10 +546,10 @@ int main(int argc, char **argv)
+             reinterpret_cast<const uint16_t *>(stgMeta.mapped), bHasCachedCoherent);
+         char jsonLine[1536];
+         snprintf(jsonLine, sizeof(jsonLine),
+-            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f},\"flow_stats\":{\"scene_cut\":%s,\"scene_cut_from_shader\":%s,\"scene_cut_diff\":%.5f,\"fallback_frac\":%.4f,\"mean_conf\":%.4f,\"flow_mag_p50\":%.3f,\"flow_mag_p95\":%.3f,\"flow_mag_p99\":%.3f,\"stats_cpu_us\":%.2f}}",
++            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f},\"flow_stats\":{\"scene_cut\":%s,\"scene_cut_from_shader\":%s,\"scene_cut_diff\":%.5f,\"fallback_frac\":%.4f,\"mean_conf\":%.4f,\"flow_mag_p50\":%.3f,\"flow_mag_p95\":%.3f,\"flow_mag_p99\":%.3f,\"flow_mag_saturated\":%u,\"stats_cpu_us\":%.2f}}",
+             fi - 1, devProps.deviceName, W, H, alpha, mode, flowDiv, (fi > 1) ? "true" : "false", bFp16 ? "true" : "false",
+             currPyrMs, flowMs, warpMs, currPyrMs + flowMs + warpMs,
+-            fst.scene_cut_triggered ? "true" : "false", fst.scene_cut_from_shader ? "true" : "false", fst.scene_cut_diff, fst.fallback_frac, fst.mean_conf, fst.flow_mag_p50, fst.flow_mag_p95, fst.flow_mag_p99, fst.cpu_us);
++            fst.scene_cut_triggered ? "true" : "false", fst.scene_cut_from_shader ? "true" : "false", fst.scene_cut_diff, fst.fallback_frac, fst.mean_conf, fst.flow_mag_p50, fst.flow_mag_p95, fst.flow_mag_p99, fst.flow_mag_saturated, fst.cpu_us);
+         printf("%s\n", jsonLine);
+         if (outDir) {
+             char jpath[512];
+diff --git a/fg_lab/test_flow_hist_unit.cpp b/fg_lab/test_flow_hist_unit.cpp
+new file mode 100644
+index 0000000..730ab70
+--- /dev/null
++++ b/fg_lab/test_flow_hist_unit.cpp
+@@ -0,0 +1,82 @@
++// Unit test for Phase 1.2 log-spaced 0..512+ px flow-magnitude histogram & saturation counter.
++// Tests synthetic 100-300 px flows (which fail on any 64 px linear-capped histogram) plus >512 px saturation.
++#include "src/fg_telemetry.hpp"
++
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint16_t floatToHalf( float f )
++{
++    uint32_t x = 0;
++    std::memcpy( &x, &f, 4 );
++    uint32_t s = ( x >> 16 ) & 0x8000u;
++    int e = int( ( x >> 23 ) & 0xFFu ) - 127 + 15;
++    uint32_t m = ( x >> 13 ) & 0x03FFu;
++    if ( e <= 0 ) return uint16_t( s );
++    if ( e >= 31 ) return uint16_t( s | 0x7C00u );
++    return uint16_t( s | ( uint32_t( e ) << 10 ) | m );
++}
++
++int main()
++{
++    // 1000 pixels (stride == 1 so every sample is counted):
++    //   0..499   (50.0%): 120 px (96, 72)
++    //   500..949 (45.0%): 240 px (240, 0)
++    //   950..989 ( 4.0%): 300 px (180, 240)
++    //   990..999 ( 1.0%): 600 px (> 512 px saturation bin -> expected flow_mag_saturated == 10)
++    constexpr size_t kN = 1000u;
++    std::vector<uint16_t> buf( kN * 4u );
++    for ( size_t i = 0; i < kN; i++ )
++    {
++        float fx = 96.0f, fy = 72.0f;
++        if ( i >= 990 )      { fx = 600.0f; fy = 0.0f; }
++        else if ( i >= 950 ) { fx = 180.0f; fy = 240.0f; }
++        else if ( i >= 500 ) { fx = 240.0f; fy = 0.0f; }
++
++        buf[ i * 4 + 0 ] = floatToHalf( fx );
++        buf[ i * 4 + 1 ] = floatToHalf( fy );
++        buf[ i * 4 + 2 ] = floatToHalf( 0.80f );
++        buf[ i * 4 + 3 ] = floatToHalf( 0.10f );
++    }
++
++    uint16_t meta[ 4 ] = { floatToHalf( 0.0f ), floatToHalf( 0.05f ), floatToHalf( 0.18f ), 0 };
++    FgFlowFrameStats_t st = ComputeFgFlowStatsFromRgba16f( buf.data(), kN, 0.25f, 0.45f, meta, true );
++
++    assert( st.valid );
++    assert( st.scene_cut_from_shader && !st.scene_cut_triggered );
++    // Each percentile must be within 5% of true value (fails immediately on any 64 px capped histogram!)
++    assert( std::fabs( st.flow_mag_p50 - 120.0f ) / 120.0f < 0.05f );
++    assert( std::fabs( st.flow_mag_p95 - 240.0f ) / 240.0f < 0.05f );
++    assert( std::fabs( st.flow_mag_p99 - 300.0f ) / 300.0f < 0.05f );
++    assert( st.flow_mag_saturated == 10u );
++
++    // Benchmark on realistic 320x200 RGBA16F buffer (500 calls)
++    constexpr size_t kFull = 320u * 200u;
++    std::vector<uint16_t> fullBuf( kFull * 4u );
++    for ( size_t i = 0; i < kFull; i++ )
++    {
++        const float mag = float( ( i % 300 ) + 1 );
++        fullBuf[ i * 4 + 0 ] = floatToHalf( mag );
++        fullBuf[ i * 4 + 1 ] = 0;
++        fullBuf[ i * 4 + 2 ] = floatToHalf( 0.75f );
++        fullBuf[ i * 4 + 3 ] = floatToHalf( 0.12f );
++    }
++    std::vector<double> us;
++    us.reserve( 500 );
++    for ( int it = 0; it < 500; it++ )
++        us.push_back( ComputeFgFlowStatsFromRgba16f( fullBuf.data(), kFull, 0.25f, 0.45f, meta, true ).cpu_us );
++    std::sort( us.begin(), us.end() );
++    double sum = 0.0;
++    for ( double v : us ) sum += v;
++
++    std::printf(
++        "[PASS] Log-spaced 0..512+ px histogram: p50=%.1f (exp 120), p95=%.1f (exp 240), p99=%.1f (exp 300), saturated=%u (exp 10)\n"
++        "[BENCH] 320x200 RGBA16F (500 calls): avg=%.2f us, p50=%.2f us, p99=%.2f us\n",
++        st.flow_mag_p50, st.flow_mag_p95, st.flow_mag_p99, st.flow_mag_saturated,
++        sum / 500.0, us[ 250 ], us[ 495 ] );
++    return 0;
++}
+diff --git a/src/fg_telemetry.hpp b/src/fg_telemetry.hpp
+index 02684b3..11214ff 100644
+--- a/src/fg_telemetry.hpp
++++ b/src/fg_telemetry.hpp
+@@ -25,6 +25,7 @@ struct FgFlowFrameStats_t
+     float flow_mag_p50 = 0.0f;
+     float flow_mag_p95 = 0.0f;
+     float flow_mag_p99 = 0.0f;
++    uint32_t flow_mag_saturated = 0u;
+     float cpu_us = 0.0f;
+ };
+ 
+@@ -76,13 +77,19 @@ inline FgFlowFrameStats_t ComputeFgFlowStatsFromRgba16f(
+     if ( !pRgba16f || nPixels == 0 )
+         return out;
+ 
++    // Log-spaced 256-bin histogram covering 0..512 px (bin 0 = 0, bins 1..254 = log2[0.125, 512], bin 255 = >512 saturated)
+     constexpr uint32_t kBins = 256u;
+-    constexpr float kBinScale = 4.0f; // 0.25 px per bin -> [0, 63.75+] px
++    constexpr uint32_t kLogBins = 254u;
++    constexpr float kMinPx = 0.125f;   // 2^-3
++    constexpr float kMaxPx = 512.0f;   // 2^9
++    constexpr float kLogMin = -3.0f;
++    constexpr float kLogSpan = 12.0f;  // log2(512) - log2(0.125) = 12 octaves (~3.3% relative bin width)
+     uint32_t hist[kBins] = {};
+ 
+     const size_t stride = std::max<size_t>( 1u, nPixels / 8192u );
+     double confSum = 0.0;
+     size_t fallbackCount = 0;
++    uint32_t saturatedCount = 0;
+     size_t sampled = 0;
+ 
+     for ( size_t i = 0; i < nPixels; i += stride )
+@@ -94,7 +101,22 @@ inline FgFlowFrameStats_t ComputeFgFlowStatsFromRgba16f(
+         const float occl = std::clamp( FgHalfToFloat( px[3] ), 0.0f, 1.0f );
+         const float mag  = ( std::isfinite( fx ) && std::isfinite( fy ) ) ? std::sqrt( fx * fx + fy * fy ) : 0.0f;
+ 
+-        const uint32_t bin = std::min<uint32_t>( kBins - 1u, uint32_t( mag * kBinScale ) );
++        uint32_t bin = 0u;
++        if ( mag > kMaxPx )
++        {
++            bin = kBins - 1u;
++            saturatedCount++;
++        }
++        else if ( mag > 0.0f )
++        {
++            if ( mag <= kMinPx )
++                bin = 1u;
++            else
++            {
++                const float t = ( std::log2( mag ) - kLogMin ) / kLogSpan;
++                bin = 1u + std::min<uint32_t>( kLogBins - 1u, uint32_t( t * float( kLogBins ) ) );
++            }
++        }
+         hist[bin]++;
+         confSum += double( conf );
+         if ( conf < flConfFallbackThresh || occl > flOcclFallbackThresh )
+@@ -105,6 +127,12 @@ inline FgFlowFrameStats_t ComputeFgFlowStatsFromRgba16f(
+     if ( sampled == 0 )
+         return out;
+ 
++    auto binToPx = [&]( uint32_t b ) -> float {
++        if ( b == 0u ) return 0.0f;
++        if ( b >= kBins - 1u ) return kMaxPx;
++        return std::exp2( kLogMin + ( ( float( b - 1u ) + 0.5f ) / float( kLogBins ) ) * kLogSpan );
++    };
++
+     auto histPct = [&]( double q ) -> float {
+         const size_t target = size_t( q * double( sampled - 1u ) );
+         size_t acc = 0;
+@@ -112,10 +140,11 @@ inline FgFlowFrameStats_t ComputeFgFlowStatsFromRgba16f(
+         {
+             acc += hist[b];
+             if ( acc > target )
+-                return ( float( b ) + 0.5f ) / kBinScale;
++                return binToPx( b );
+         }
+-        return float( kBins - 1u ) / kBinScale;
++        return kMaxPx;
+     };
++    out.flow_mag_saturated = saturatedCount;
+ 
+     out.valid = true;
+     out.mean_conf = float( confSum / double( sampled ) );
+@@ -245,6 +274,7 @@ public:
+         m_flFlowMagP95Sum   += double( st.flow_mag_p95 );
+         m_flFlowMagP99Sum   += double( st.flow_mag_p99 );
+         m_flSceneCutDiffSum += double( st.scene_cut_diff );
++        m_uFlowMagSaturatedTotal += uint64_t( st.flow_mag_saturated );
+         m_bLastReadbackCached = st.readback_host_cached;
+         if ( m_vFlowCpuUs.size() < k_nMaxSamples )
+             m_vFlowCpuUs.push_back( double( st.cpu_us ) );
+@@ -418,6 +448,7 @@ public:
+             "    \"flow_mag_p50\": %.3f,\n"
+             "    \"flow_mag_p95\": %.3f,\n"
+             "    \"flow_mag_p99\": %.3f,\n"
++            "    \"flow_mag_saturated\": %llu,\n"
+             "    \"readback_host_cached\": %s,\n"
+             "    \"stats_cpu_us_avg\": %.2f,\n"
+             "    \"stats_cpu_us_p99\": %.2f\n"
+@@ -455,6 +486,7 @@ public:
+             m_flFlowMagP50Sum * invFlowN,
+             m_flFlowMagP95Sum * invFlowN,
+             m_flFlowMagP99Sum * invFlowN,
++            (unsigned long long)m_uFlowMagSaturatedTotal,
+             m_bLastReadbackCached ? "true" : "false",
+             flowCpuStats.mean,
+             flowCpuStats.p99 );
+@@ -579,6 +611,7 @@ private:
+     double m_flFlowMagP95Sum = 0.0;
+     double m_flFlowMagP99Sum = 0.0;
+     double m_flSceneCutDiffSum = 0.0;
++    uint64_t m_uFlowMagSaturatedTotal = 0;
+     bool m_bLastReadbackCached = false;
+     std::vector<double> m_vFlowCpuUs;
+ 
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index e51fb78..12f0d19 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -1879,7 +1879,7 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 		targetDescriptors[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+ 		if (m_auxTarget)
+ 		{
+-			targetDescriptors[1].imageView = m_auxTarget->srgbView();
++			targetDescriptors[1].imageView = m_auxTarget->linearView() ? m_auxTarget->linearView() : m_auxTarget->srgbView();
+ 			targetDescriptors[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+ 		}
+ 	}
+@@ -1899,6 +1899,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 	m_device->vk.CmdDispatch(m_cmdBuffer, x, y, z);
+ 
+ 	markDirty(m_target);
++	if (m_auxTarget)
++		markDirty(m_auxTarget);
+ }
+ 
+ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst)

@@ -790,6 +790,7 @@ static void page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsi
 
 	// This is the last vblank time
 	uint64_t vblanktime = sec * 1'000'000'000lu + usec * 1'000lu;
+	FgTelemetryRecordDrmPageFlip( frame, vblanktime );
 	GetVBlankTimer().MarkVBlank( vblanktime, true );
 
 	// TODO: get the fbids_queued instance from data if we ever have more than one in flight
@@ -3298,7 +3299,8 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
 		if ( drm->pCRTC != nullptr )
 			flags |= DRM_MODE_PAGE_FLIP_EVENT;
 
-		if ( async || g_bForceAsyncFlips )
+		const bool bBlockAsyncForFrameGen = g_bFrameGenForceVsync && ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
+		if ( !bBlockAsyncForFrameGen && ( async || g_bForceAsyncFlips ) )
 			flags |= DRM_MODE_PAGE_FLIP_ASYNC;
 	}
 

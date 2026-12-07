@@ -4,6 +4,7 @@
 #extension GL_EXT_scalar_block_layout : require
 
 #include "descriptor_set.h"
+#include "fg_params_block.h"
 
 // Pass 2 (v5 Next-Level):
 // Directional background-flow disocclusion inpainting (eliminates foreground object halos),
@@ -22,11 +23,12 @@ uniform layers_t {
     float u_alpha;          // interpolation factor in (0.0, 1.0)
     float u_sceneCutThresh; // luma delta threshold for scene-cut fallback
     float u_flowScale;      // motion vector scale factor
-    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion
+    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion, 5 = param echo
     float u_sharpness;      // synthetic frame RCAS-lite sharpness (0.0..1.0)
     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
     vec4  u_hudMask;        // optional manual static HUD rect (x, y, w, h) in 0..1 UV
+    FgParams_t u_p;
 };
 
 // s_samplers[0] = prevFrame (overlay-free base game frame)
@@ -110,7 +112,7 @@ vec4 sampleBestOf4Flow(vec2 uv, vec2 invSize, float alpha)
     vec2 d1 = cands[1].xy - cands[0].xy;
     vec2 d2 = cands[2].xy - cands[0].xy;
     vec2 d3 = cands[3].xy - cands[0].xy;
-    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < 1.44)
+    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < u_p.best4_early_out_sq)
         return textureLod(s_samplers[2], uv, 0.0);
 
     vec4 best = cands[0];
@@ -155,6 +157,26 @@ void main()
     uvec2 pos = gl_GlobalInvocationID.xy;
     if (pos.x >= u_width || pos.y >= u_height)
         return;
+
+    if (u_debugMode == 5u)
+    {
+        if (pos.y == 0u && pos.x < 40u)
+        {
+            uint bits = fgParamEchoBits(u_p, pos.x);
+            vec4 enc = vec4(
+                float( bits         & 0xFFu),
+                float((bits >> 8u)  & 0xFFu),
+                float((bits >> 16u) & 0xFFu),
+                float((bits >> 24u) & 0xFFu)
+            ) / 255.0;
+            imageStore(dst, ivec2(pos), enc);
+        }
+        else
+        {
+            imageStore(dst, ivec2(pos), vec4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
 
     vec2 invSize = 1.0 / vec2(u_width, u_height);
     vec2 uv = (vec2(pos) + 0.5) * invSize;
@@ -249,21 +271,21 @@ void main()
     float edgeContrast = max(max(abs(currLuma - luma(nL)), abs(currLuma - luma(nR))),
                              max(abs(currLuma - luma(nU)), abs(currLuma - luma(nD))));
     float staticDelta = length(currColor - prevColor);
-    float hudProtect = (1.0 - smoothstep(0.008, 0.025, staticDelta)) * smoothstep(0.08, 0.22, edgeContrast);
+    float hudProtect = (1.0 - smoothstep(u_p.hud_static_lo, u_p.hud_static_hi, staticDelta)) * smoothstep(u_p.hud_edge_lo, u_p.hud_edge_hi, edgeContrast);
 
-    vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, 1.20);
+    vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, u_p.ycocg_gamma);
 
     float warpErr = abs(luma(warpedPrev) - luma(warpedCurr));
-    float particlePop = smoothstep(0.22, 0.45, staticDelta) * smoothstep(0.10, 0.28, warpErr);
-    float photoConf = 1.0 - smoothstep(0.04, 0.20, warpErr);
-    float totalConf = conf * photoConf * (1.0 - particlePop * 0.85);
+    float particlePop = smoothstep(u_p.particle_static_lo, u_p.particle_static_hi, staticDelta) * smoothstep(u_p.particle_warp_lo, u_p.particle_warp_hi, warpErr);
+    float photoConf = 1.0 - smoothstep(u_p.photo_conf_lo, u_p.photo_conf_hi, warpErr);
+    float totalConf = conf * photoConf * (1.0 - particlePop * u_p.particle_weight);
 
     float errPrev = abs(luma(clampedPrev) - prevLuma);
     float errCurr = abs(luma(warpedCurr) - currLuma);
-    vec3 occlSafe = (errCurr <= errPrev) ? warpedCurr : clampedPrev;
+    vec3 occlSafe = (occl > u_p.occl_safe_occl_thresh && warpErr > u_p.occl_safe_err_thresh) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
 
-    vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occl * 0.75);
-    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh)
+    vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occl * u_p.occl_blend_weight);
+    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh || warpErr > u_p.fallback_warp_err)
         ? currColor
         : mix(prevColor, currColor, u_alpha);
 

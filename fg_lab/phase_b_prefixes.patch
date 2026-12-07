@@ -1,0 +1,810 @@
+diff --git a/fg_lab/PREFIXES_RESULTS_TEMPLATE.md b/fg_lab/PREFIXES_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..d712516
+--- /dev/null
++++ b/fg_lab/PREFIXES_RESULTS_TEMPLATE.md
+@@ -0,0 +1,22 @@
++# FG-Lab Pre-Fixes (1–4) Real Hardware Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **GPU / Driver:** `<e.g., Intel UHD Graphics (ADL-P GT2) / Mesa ANV ...>`
++- **Commit / Patch:** `phase_b_prefixes.patch` on top of `phase_b_patchups.patch`
++
++## 1. Patch & Build
++- `git apply --check fg_lab/phase_b_prefixes.patch`: `<PASS / FAIL>`
++- `ninja -C build-alderlake src/gamescope src/fg_headless_runner`: `<PASS / FAIL>`
++
++## 2. Test Suite Output (`python3 fg_lab/test_params_parity.py`)
++Paste exact stdout/stderr here:
++```text
++<paste output>
++```
++
++## 3. Summary Checklist
++- [ ] Pre-Fix #1: Partial JSON + `--frame-gen-preset quality` preserves `sharpness == 0.40` (`source: "preset"`)
++- [ ] Pre-Fix #2: `--debug-param-echo` bit-exact IEEE-754 match on 40/40 fields (default + custom JSON)
++- [ ] Pre-Fix #3: `--frame-gen-print-config` prints all 40 fields + `default`/`preset`/`file`/`CLI` sources
++- [ ] Pre-Fix #4: `src/rendervulkan.cpp` & `fg_headless_runner.cpp` UBO `static_assert`s compile cleanly
++- [ ] Ready to proceed to **Phase E** (`--frame-gen-stats-json`, `--frame-gen-dump`, upgraded equivalence + order test + automated benchmark table)
+diff --git a/fg_lab/PREFIXES_VERIFY.md b/fg_lab/PREFIXES_VERIFY.md
+new file mode 100644
+index 0000000..4dffe0c
+--- /dev/null
++++ b/fg_lab/PREFIXES_VERIFY.md
+@@ -0,0 +1,46 @@
++# FG-Lab Pre-Fixes (1–4) Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/phase_b_prefixes.patch` on top of `phase_b_patchups.patch`.
++
++## 1. Apply patch & rebuild
++```bash
++git apply --check fg_lab/phase_b_prefixes.patch
++git apply fg_lab/phase_b_prefixes.patch
++ninja -C build-alderlake src/gamescope src/fg_headless_runner
++```
++**Pass criteria:**
++- `git apply --check` exits `0` with no errors or warnings.
++- `ninja` recompiles `cs_framegen.comp`, `cs_framegen_fp16.comp`, `src/main.cpp`, `src/rendervulkan.cpp`, and `fg_lab/fg_headless_runner.cpp` cleanly with all `static_assert`s passing.
++
++## 2. Verify `--frame-gen-print-config` & partial JSON + preset seeding (Pre-Fixes #1 & #3)
++```bash
++./build-alderlake/src/gamescope --frame-gen-preset quality --frame-gen-print-config | python3 -m json.tool | head -n 30
++```
++**Pass criteria:**
++- Output is valid JSON containing `"flow_div": {"value": 2, "source": "preset"}` and `"params"` with all **40** keys, each with `"value"` and `"source"` (`"default"`, `"preset"`, `"file"`, or `"CLI"`).
++- `sharpness` reports `{"value": 0.4, "source": "preset"}`.
++
++## 3. Run full Pre-Fixes + Patch-ups test suite (includes `--debug-param-echo`, Pre-Fix #2)
++```bash
++python3 fg_lab/test_params_parity.py \
++  --runner build-alderlake/src/fg_headless_runner \
++  --gamescope build-alderlake/src/gamescope \
++  --params fg_lab/fg_params.json
++```
++**Pass criteria:**
++- `[OK] --frame-gen-print-config prints all 40 fields + sources`
++- `[OK] Partial JSON + --frame-gen-preset quality kept sharpness=0.40 (source='preset') and loaded file keys (source='file')`
++- `[OK] Full provenance chain verified: default < preset < file < CLI`
++- `[OK] --debug-param-echo passed bit-exact IEEE-754 equality on 40/40 fields (default + custom JSON)`
++- `[OK] Strict JSON rejection passed with specific stderr matches (5/5 cases)`
++- `[PARITY] defaults vs fg_params.json: max_abs_diff=0`
++- `[GOLDEN] max_abs_diff<=1`
++- `[PER-FIELD SWEEP] Tested 40/40 fields | zero_effect=[]`
++- `[DIRECTIONAL] 5/5 passed`
++- `[PASS] Phase B Pre-Fixes + Patch-ups complete.`
++
++## 4. Production `uploadConstants` 256-byte limit verification (Pre-Fix #4)
++Verified directly in `src/rendervulkan.hpp` and `src/rendervulkan.cpp`:
++- `CVulkanCmdBuffer::uploadConstants<PushData>()` (`src/rendervulkan.cpp:1720`) allocates `sizeof(data)` bytes from `CVulkanDevice::m_uploadBuffer` (`upload_buffer_size = 1920 * 1080 * 4 = 8,294,400 B`) via `uploadBufferData(sizeof(data))`, aligned to `m_uUploadAlignment = max(16, minUniformBufferOffsetAlignment)`.
++- `CVulkanCmdBuffer::dispatch()` (`src/rendervulkan.cpp:1825`) binds binding `0` as `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` with `offset = m_renderBufferOffset` and `range = VK_WHOLE_SIZE` (not `vkCmdPushConstants`).
++- Compile-time `static_assert`s in `src/rendervulkan.cpp` and `fg_lab/fg_headless_runner.cpp` verify all three FrameGen UBO structs (`FrameGenLumaPushData_t` = 176 B, `FrameGenFlowPushData_t` = 192 B, `FrameGenPushData_t` = 216 B) are `<= 256 B` (matching `fg_headless_runner`'s 256 B UBO slot, `<= 16384 B` Vulkan minimum `maxUniformBufferRange`, and `<= CVulkanDevice::upload_buffer_size`).
+diff --git a/fg_lab/fg_headless_runner.cpp b/fg_lab/fg_headless_runner.cpp
+index ece3c9a..9cb5209 100644
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -67,6 +67,8 @@ struct WarpPush_t {
+     float    u_hudMask[4];
+     FgTunableParams_t u_p;
+ };
++static_assert(sizeof(LumaPush_t) <= 256, "LumaPush_t exceeds 256-byte UBO");
++static_assert(sizeof(FlowPush_t) <= 256, "FlowPush_t exceeds 256-byte UBO");
+ static_assert(sizeof(WarpPush_t) <= 256, "WarpPush_t exceeds 256-byte UBO");
+ 
+ struct ImageRes {
+@@ -213,6 +215,7 @@ int main(int argc, char **argv)
+         else if (strcmp(argv[i], "--flow-scale") == 0 && i + 1 < argc) { flowScale = std::strtof(argv[++i], nullptr); cliFlowScale = true; }
+         else if (strcmp(argv[i], "--sharpness") == 0 && i + 1 < argc) { sharpness = std::strtof(argv[++i], nullptr); cliSharpness = true; }
+         else if (strcmp(argv[i], "--debug") == 0 && i + 1 < argc) debugMode = uint32_t(std::atoi(argv[++i]));
++        else if (strcmp(argv[i], "--debug-param-echo") == 0) debugMode = 5u;
+         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
+     }
+ 
+diff --git a/fg_lab/test_params_parity.py b/fg_lab/test_params_parity.py
+index e0a041e..58afd17 100644
+--- a/fg_lab/test_params_parity.py
++++ b/fg_lab/test_params_parity.py
+@@ -1,10 +1,13 @@
+ #!/usr/bin/env python3
+-"""FG-Lab Phase B Patch-ups:
+-1. Strict JSON rejection asserting SPECIFIC stderr messages (unknown, duplicate, NaN, lo>=hi, out-of-bounds).
+-2. Preset regression check (--frame-gen-preset quality yields sharpness == 0.40 when no params/sharpness CLI given).
+-3. Precedence check (defaults < params file < explicit CLI flags).
+-4. Golden parity check (<= 1 LSB against Phase A golden) — with --rebaseline executing ONLY after full suite passes!
+-5. 40-field perturbation sweep + 5 directional physics/monotonicity tests.
++"""FG-Lab Phase B Pre-Fixes + Patch-ups Verification Suite:
++1. --frame-gen-print-config: verifies all 40 fields + per-field provenance (default / preset / file / CLI).
++2. Partial JSON + --frame-gen-preset quality: verifies omitted keys preserve preset values (sharpness == 0.40, source == "preset").
++3. --debug-param-echo: GPU shader echoes all 40 u_p floats bit-exactly (IEEE-754) into pixels (0..39, 0); asserts exact equality with JSON (both default and 40-field custom JSON).
++4. Strict JSON rejection asserting SPECIFIC stderr messages (unknown, duplicate, NaN, lo>=hi, out-of-bounds).
++5. Built-in defaults vs fg_params.json parity (0 diff) + Phase A golden check (<= 1 LSB).
++6. Precedence check (defaults < params file < explicit CLI flags).
++7. 40-field perturbation sweep + 5 directional monotonicity tests.
++8. --rebaseline executes ONLY after the entire suite passes.
+ """
+ 
+ from __future__ import annotations
+@@ -12,6 +15,7 @@ from __future__ import annotations
+ import argparse
+ import hashlib
+ import json
++import struct
+ import subprocess
+ import sys
+ import tempfile
+@@ -20,6 +24,19 @@ from pathlib import Path
+ import cv2
+ import numpy as np
+ 
++PARAM_ORDER = [
++    "census_eps_min", "census_eps_max", "census_noise_gain", "pyramid_census_eps",
++    "census_cost_weight", "luma_cost_weight", "zero_flow_prior", "temporal_flow_prior",
++    "neighbor_smooth_weight", "dis_grad_reg", "lk_clamp", "temporal_gate",
++    "temporal_blend", "occl_err_lo", "occl_err_hi", "occl_div_weight",
++    "div_lo", "div_hi", "conf_err_lo", "conf_err_hi",
++    "scene_cut_thresh", "flow_scale", "sharpness", "ycocg_gamma",
++    "photo_conf_lo", "photo_conf_hi", "occl_blend_weight", "occl_safe_occl_thresh",
++    "occl_safe_err_thresh", "fallback_warp_err", "particle_static_lo", "particle_static_hi",
++    "particle_warp_lo", "particle_warp_hi", "particle_weight", "best4_early_out_sq",
++    "hud_static_lo", "hud_static_hi", "hud_edge_lo", "hud_edge_hi",
++]
++
+ 
+ def make_rich_sequence(out_dir: Path) -> list[Path]:
+     out_dir.mkdir(parents=True, exist_ok=True)
+@@ -63,8 +80,30 @@ def laplacian_energy(bgr: np.ndarray) -> float:
+     return float(np.mean(np.abs(cv2.Laplacian(gray, cv2.CV_32F))))
+ 
+ 
++def verify_param_echo(runner: str, prev_p: Path, curr_p: Path, json_path: Path, expected: dict, out_png: Path) -> None:
++    run_cmd([
++        runner, "--prev", str(prev_p), "--curr", str(curr_p),
++        "--out", str(out_png), "--frame-gen-params", str(json_path),
++        "--debug-param-echo", "--warmup", "0",
++    ])
++    im = cv2.imread(str(out_png), cv2.IMREAD_UNCHANGED)
++    if im is None or im.shape[2] != 4 or im.shape[1] < 40:
++        raise RuntimeError(f"Param echo image invalid shape: {None if im is None else im.shape}")
++    mismatches = []
++    for idx, key in enumerate(PARAM_ORDER):
++        b, g, r, a = [int(v) for v in im[0, idx]]  # OpenCV loads RGBA PNG as BGRA
++        got_bits = struct.unpack("<I", bytes([r, g, b, a]))[0]
++        got_val = struct.unpack("<f", bytes([r, g, b, a]))[0]
++        exp_val = float(expected[key])
++        exp_bits = struct.unpack("<I", struct.pack("<f", exp_val))[0]
++        if got_bits != exp_bits:
++            mismatches.append((key, exp_val, got_val, hex(exp_bits), hex(got_bits)))
++    if mismatches:
++        raise RuntimeError(f"--debug-param-echo mismatch on {len(mismatches)}/40 fields: {mismatches[:5]}")
++
++
+ def main() -> int:
+-    ap = argparse.ArgumentParser(description="Phase B Patch-ups full verification suite")
++    ap = argparse.ArgumentParser(description="Phase B Pre-Fixes + Patch-ups full verification suite")
+     ap.add_argument("--runner", default="build-alderlake/src/fg_headless_runner")
+     ap.add_argument("--gamescope", default="build-alderlake/src/gamescope")
+     ap.add_argument("--params", default="fg_lab/fg_params.json")
+@@ -80,21 +119,98 @@ def main() -> int:
+ 
+     base_params = json.loads(Path(args.params).read_text())
+ 
+-    # 1. Production Gamescope preset regression test (--frame-gen-preset quality => sharpness 0.40)
+-    if Path(args.gamescope).exists():
+-        r_pre = run_cmd([args.gamescope, "--frame-gen-preset", "quality", "--frame-gen-print-config"])
+-        cfg = json.loads(r_pre.stdout.strip().splitlines()[-1])
+-        if abs(cfg["sharpness"] - 0.40) > 1e-4 or cfg["flow_div"] != 2:
+-            print(f"FAIL: --frame-gen-preset quality regression: got {cfg}", file=sys.stderr)
+-            return 1
+-        print(f"[OK] Preset regression passed: --frame-gen-preset quality -> sharpness={cfg['sharpness']:.2f}, flow_div={cfg['flow_div']}")
+-    else:
+-        print(f"[WARN] {args.gamescope} not found; skipping gamescope preset CLI check")
+-
+-    with tempfile.TemporaryDirectory(prefix="fg_phase_b_pu_") as td:
++    with tempfile.TemporaryDirectory(prefix="fg_phase_b_pf_") as td:
+         tdir = Path(td)
+ 
+-        # 2. Strict JSON rejection tests WITH specific stderr message assertions
++        # 1. Production Gamescope --frame-gen-print-config + preset + partial JSON + CLI provenance checks
++        if Path(args.gamescope).exists():
++            # 1a. Preset only
++            r_pre = run_cmd([args.gamescope, "--frame-gen-preset", "quality", "--frame-gen-print-config"])
++            cfg = json.loads(r_pre.stdout.strip().splitlines()[-1])
++            params_out = cfg.get("params", {})
++            if len(params_out) != 40 or set(params_out.keys()) != set(PARAM_ORDER):
++                print(f"FAIL: --frame-gen-print-config expected 40 keys, got {len(params_out)}", file=sys.stderr)
++                return 1
++            if (
++                abs(params_out["sharpness"]["value"] - 0.40) > 1e-5
++                or params_out["sharpness"]["source"] != "preset"
++                or cfg["flow_div"]["value"] != 2
++                or cfg["flow_div"]["source"] != "preset"
++                or params_out["ycocg_gamma"]["source"] != "default"
++            ):
++                print(f"FAIL: Preset provenance check failed: {cfg['flow_div']} sharpness={params_out['sharpness']} gamma={params_out['ycocg_gamma']}", file=sys.stderr)
++                return 1
++            print("[OK] --frame-gen-print-config prints all 40 fields + sources (preset/default verified)")
++
++            # 1b. Pre-Fix #1: Partial JSON + --frame-gen-preset quality MUST keep sharpness == 0.40 (source "preset")
++            partial_p = tdir / "partial.json"
++            partial_p.write_text(json.dumps({"ycocg_gamma": 1.15, "occl_blend_weight": 0.72}))
++            r_part = run_cmd([
++                args.gamescope,
++                "--frame-gen-preset", "quality",
++                "--frame-gen-params", str(partial_p),
++                "--frame-gen-print-config",
++            ])
++            cfg_part = json.loads(r_part.stdout.strip().splitlines()[-1])
++            pp = cfg_part["params"]
++            if (
++                abs(pp["sharpness"]["value"] - 0.40) > 1e-5
++                or pp["sharpness"]["source"] != "preset"
++                or abs(pp["ycocg_gamma"]["value"] - 1.15) > 1e-5
++                or pp["ycocg_gamma"]["source"] != "file"
++                or abs(pp["occl_blend_weight"]["value"] - 0.72) > 1e-5
++                or pp["occl_blend_weight"]["source"] != "file"
++                or pp["census_eps_min"]["source"] != "default"
++            ):
++                print(f"FAIL: Partial JSON + preset quality failed: sharpness={pp['sharpness']} gamma={pp['ycocg_gamma']}", file=sys.stderr)
++                return 1
++            print("[OK] Partial JSON + --frame-gen-preset quality kept sharpness=0.40 (source='preset') and loaded file keys (source='file')")
++
++            # 1c. Explicit CLI overrides preset & file and reports source == "CLI"
++            r_cli = run_cmd([
++                args.gamescope,
++                "--frame-gen-preset", "quality",
++                "--frame-gen-params", str(partial_p),
++                "--frame-gen-sharpness", "0.55",
++                "--frame-gen-flow-div", "4",
++                "--frame-gen-print-config",
++            ])
++            cfg_cli = json.loads(r_cli.stdout.strip().splitlines()[-1])
++            cp = cfg_cli["params"]
++            if (
++                abs(cp["sharpness"]["value"] - 0.55) > 1e-5
++                or cp["sharpness"]["source"] != "CLI"
++                or cfg_cli["flow_div"]["value"] != 4
++                or cfg_cli["flow_div"]["source"] != "CLI"
++                or cp["ycocg_gamma"]["source"] != "file"
++            ):
++                print(f"FAIL: CLI provenance override failed: flow_div={cfg_cli['flow_div']} sharpness={cp['sharpness']}", file=sys.stderr)
++                return 1
++            print("[OK] Full provenance chain verified: default < preset < file < CLI")
++        else:
++            print(f"FAIL: {args.gamescope} not found (required for Pre-Fixes #1 and #3)", file=sys.stderr)
++            return 2
++
++        # 2. Pre-Fix #2: --debug-param-echo bit-exact IEEE-754 round-trip for ALL 40 fields
++        verify_param_echo(args.runner, prev_p, curr_p, Path(args.params), base_params, tdir / "echo_default.png")
++        custom_40 = {
++            "census_eps_min": 0.011, "census_eps_max": 0.041, "census_noise_gain": 0.63, "pyramid_census_eps": 0.019,
++            "census_cost_weight": 0.145, "luma_cost_weight": 0.62, "zero_flow_prior": 0.0023, "temporal_flow_prior": 0.0019,
++            "neighbor_smooth_weight": 0.021, "dis_grad_reg": 0.0055, "lk_clamp": 0.52, "temporal_gate": 2.45,
++            "temporal_blend": 0.27, "occl_err_lo": 0.12, "occl_err_hi": 0.49, "occl_div_weight": 0.61,
++            "div_lo": 1.35, "div_hi": 5.25, "conf_err_lo": 0.07, "conf_err_hi": 0.44,
++            "scene_cut_thresh": 0.21, "flow_scale": 1.15, "sharpness": 0.37, "ycocg_gamma": 1.05,
++            "photo_conf_lo": 0.029, "photo_conf_hi": 0.13, "occl_blend_weight": 0.74, "occl_safe_occl_thresh": 0.48,
++            "occl_safe_err_thresh": 0.09, "fallback_warp_err": 0.12, "particle_static_lo": 0.18, "particle_static_hi": 0.46,
++            "particle_warp_lo": 0.07, "particle_warp_hi": 0.25, "particle_weight": 0.83, "best4_early_out_sq": 1.75,
++            "hud_static_lo": 0.009, "hud_static_hi": 0.031, "hud_edge_lo": 0.09, "hud_edge_hi": 0.26,
++        }
++        custom_p = tdir / "custom_40.json"
++        custom_p.write_text(json.dumps(custom_40))
++        verify_param_echo(args.runner, prev_p, curr_p, custom_p, custom_40, tdir / "echo_custom.png")
++        print("[OK] --debug-param-echo passed bit-exact IEEE-754 equality on 40/40 fields (default + custom JSON)")
++
++        # 3. Strict JSON rejection tests WITH specific stderr message assertions
+         bad_cases = [
+             ("unknown_key", '{"unknown_knob": 1.0}', "Unknown key"),
+             ("duplicate_key", '{"flow_scale": 1.0, "flow_scale": 1.2}', "Duplicate key"),
+@@ -111,7 +227,7 @@ def main() -> int:
+                 return 1
+         print("[OK] Strict JSON rejection passed with specific stderr matches (5/5 cases)")
+ 
+-        # 3. Built-in defaults vs fg_params.json parity (0 diff) + Phase A golden check (<= 1 LSB)
++        # 4. Built-in defaults vs fg_params.json parity (0 diff) + Phase A golden check (<= 1 LSB)
+         out_def, out_json = tdir / "def.png", tdir / "json.png"
+         run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_def)])
+         r_json = run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_json), "--frame-gen-params", args.params])
+@@ -135,7 +251,7 @@ def main() -> int:
+         if g_diff > 1:
+             return 1
+ 
+-        # 4. Precedence check: params file < explicit CLI flag
++        # 5. Runner precedence check: params file < explicit CLI flag
+         mod_sc_p = tdir / "sc_low.json"
+         mod_sc_p.write_text(json.dumps(dict(base_params, scene_cut_thresh=0.001)))
+         out_cli = tdir / "cli_override.png"
+@@ -146,7 +262,7 @@ def main() -> int:
+             return 1
+         print("[OK] Precedence check passed (params < explicit CLI)")
+ 
+-        # 5. Per-field 40-parameter perturbation sweep on rich 3-frame sequence
++        # 6. Per-field 40-parameter perturbation sweep on rich 3-frame sequence
+         rich = make_rich_sequence(tdir / "rich")
+         seq_base = tdir / "seq_base"
+         seq_base.mkdir()
+@@ -188,32 +304,27 @@ def main() -> int:
+         if zero_effect:
+             return 1
+ 
+-        # 6. 5 Directional Monotonicity Tests
+-        # D1: Lowering scene_cut_thresh to 0.001 forces pure curr fallback (L1 vs curr == 0)
++        # 7. 5 Directional Monotonicity Tests
+         im_sc = run_seq_with({"scene_cut_thresh": 0.001})
+         d1_err = float(np.mean(np.abs(im_sc[:, :, :3].astype(np.float32) - curr_rich.astype(np.float32))))
+         assert d1_err < 1e-3, f"D1 failed: scene_cut=0.001 should yield curr frame (err={d1_err})"
+ 
+-        # D2: Raising sharpness (0.0 -> 0.8) must increase Laplacian high-frequency energy
+         im_sh = run_seq_with({"sharpness": 0.8})
+         e_base, e_sharp = laplacian_energy(ref1), laplacian_energy(im_sh)
+         assert e_sharp > e_base, f"D2 failed: sharpness=0.8 energy ({e_sharp}) <= base ({e_base})"
+ 
+-        # D3: Tightening ycocg_gamma (2.5 -> 0.15) must reduce L1 distance to curr
+         im_g_hi = run_seq_with({"ycocg_gamma": 2.5})
+         im_g_lo = run_seq_with({"ycocg_gamma": 0.15})
+         d_hi = float(np.mean(np.abs(im_g_hi[:, :, :3].astype(np.float32) - curr_rich.astype(np.float32))))
+         d_lo = float(np.mean(np.abs(im_g_lo[:, :, :3].astype(np.float32) - curr_rich.astype(np.float32))))
+         assert d_lo <= d_hi, f"D3 failed: tighter ycocg_gamma did not pull closer to curr ({d_lo} > {d_hi})"
+ 
+-        # D4: Lowering fallback_warp_err (0.50 -> 0.002) must reduce L1 distance to curr
+         im_fb_hi = run_seq_with({"fallback_warp_err": 0.50})
+         im_fb_lo = run_seq_with({"fallback_warp_err": 0.002})
+         fb_hi = float(np.mean(np.abs(im_fb_hi[:, :, :3].astype(np.float32) - curr_rich.astype(np.float32))))
+         fb_lo = float(np.mean(np.abs(im_fb_lo[:, :, :3].astype(np.float32) - curr_rich.astype(np.float32))))
+         assert fb_lo <= fb_hi, f"D4 failed: lower fallback_warp_err did not increase curr fallback ({fb_lo} > {fb_hi})"
+ 
+-        # D5: Raising hud_static_hi (0.01 -> 0.40) must NOT increase error inside static HUD box [16:50, 16:135]
+         im_h_lo = run_seq_with({"hud_static_lo": 0.002, "hud_static_hi": 0.010})
+         im_h_hi = run_seq_with({"hud_static_lo": 0.002, "hud_static_hi": 0.400})
+         hud_err_lo = float(np.mean(np.abs(im_h_lo[16:50, 16:135, :3].astype(np.float32) - curr_rich[16:50, 16:135].astype(np.float32))))
+@@ -222,14 +333,14 @@ def main() -> int:
+ 
+         print(f"[DIRECTIONAL] 5/5 passed (D1_sc={d1_err:.4f}, D2_lap={e_base:.2f}->{e_sharp:.2f}, D3_ycocg={d_hi:.2f}->{d_lo:.2f}, D4_fb={fb_hi:.2f}->{fb_lo:.2f}, D5_hud={hud_err_lo:.3f}->{hud_err_hi:.3f})")
+ 
+-        # 7. Rebaseline ONLY AFTER the entire suite passes!
++        # 8. Rebaseline ONLY AFTER the entire suite passes
+         if args.rebaseline:
+             golden_p.write_bytes(out_json.read_bytes())
+             sha = hashlib.sha256(golden_p.read_bytes()).hexdigest()
+             (wdir / dev_slug / "golden_sha256.txt").write_text(sha + "\n")
+             print(f"[REBASELINE] Updated {golden_p} AFTER full suite passed (sha256={sha[:16]}...)")
+ 
+-        print("[PASS] Phase B Patch-ups complete.")
++        print("[PASS] Phase B Pre-Fixes + Patch-ups complete.")
+         return 0
+ 
+ 
+diff --git a/src/fg_params.hpp b/src/fg_params.hpp
+index 9bda5ed..83b9522 100644
+--- a/src/fg_params.hpp
++++ b/src/fg_params.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cctype>
+ #include <cmath>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -64,6 +65,25 @@ struct FgTunableParams_t
+ 
+ static_assert( sizeof( FgTunableParams_t ) == 40u * sizeof( float ), "FgTunableParams_t must remain 40 tightly packed floats matching GLSL scalar layout" );
+ 
++enum class FgParamSource : uint8_t
++{
++    Default = 0,
++    Preset  = 1,
++    File    = 2,
++    Cli     = 3,
++};
++
++inline const char *FgParamSourceName( FgParamSource s )
++{
++    switch ( s )
++    {
++        case FgParamSource::Preset: return "preset";
++        case FgParamSource::File:   return "file";
++        case FgParamSource::Cli:    return "CLI";
++        default:                    return "default";
++    }
++}
++
+ struct FgParamBound_t { const char *name; float minVal; float maxVal; };
+ static constexpr FgParamBound_t k_FgParamBounds[40] = {
+     { "census_eps_min", 0.001f, 0.25f },
+@@ -108,6 +128,30 @@ static constexpr FgParamBound_t k_FgParamBounds[40] = {
+     { "hud_edge_hi", 0.05f, 1.0f },
+ };
+ 
++struct FgParamSources_t
++{
++    FgParamSource sources[40]{};
++
++    void set( size_t idx, FgParamSource src )
++    {
++        if ( idx < 40u )
++            sources[idx] = src;
++    }
++
++    bool setByName( const char *name, FgParamSource src )
++    {
++        for ( size_t i = 0; i < 40u; i++ )
++        {
++            if ( std::strcmp( k_FgParamBounds[i].name, name ) == 0 )
++            {
++                sources[i] = src;
++                return true;
++            }
++        }
++        return false;
++    }
++};
++
+ inline bool ValidateFgParams( const FgTunableParams_t &p, std::string *pErr = nullptr )
+ {
+     auto fail = [&]( const std::string &msg ) {
+@@ -148,7 +192,8 @@ inline bool ValidateFgParams( const FgTunableParams_t &p, std::string *pErr = nu
+ 
+ // Strict zero-dependency JSON object loader:
+ // Rejects unknown keys, duplicate keys, NaN/Inf, malformed syntax, and invalid lo >= hi smoothstep pairs.
+-inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &out, std::string *pErr = nullptr )
++// Keys absent from a partial JSON retain their pre-seeded values in `out` (and their existing source in `pSources`).
++inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &out, std::string *pErr = nullptr, FgParamSources_t *pSources = nullptr )
+ {
+     auto fail = [&]( const std::string &msg ) {
+         if ( pErr ) *pErr = msg;
+@@ -167,48 +212,13 @@ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &ou
+     const std::string s = oss.str();
+ 
+     FgTunableParams_t tmp = out;
+-    std::unordered_map<std::string, float *> fields = {
+-        { "census_eps_min", &tmp.census_eps_min },
+-        { "census_eps_max", &tmp.census_eps_max },
+-        { "census_noise_gain", &tmp.census_noise_gain },
+-        { "pyramid_census_eps", &tmp.pyramid_census_eps },
+-        { "census_cost_weight", &tmp.census_cost_weight },
+-        { "luma_cost_weight", &tmp.luma_cost_weight },
+-        { "zero_flow_prior", &tmp.zero_flow_prior },
+-        { "temporal_flow_prior", &tmp.temporal_flow_prior },
+-        { "neighbor_smooth_weight", &tmp.neighbor_smooth_weight },
+-        { "dis_grad_reg", &tmp.dis_grad_reg },
+-        { "lk_clamp", &tmp.lk_clamp },
+-        { "temporal_gate", &tmp.temporal_gate },
+-        { "temporal_blend", &tmp.temporal_blend },
+-        { "occl_err_lo", &tmp.occl_err_lo },
+-        { "occl_err_hi", &tmp.occl_err_hi },
+-        { "occl_div_weight", &tmp.occl_div_weight },
+-        { "div_lo", &tmp.div_lo },
+-        { "div_hi", &tmp.div_hi },
+-        { "conf_err_lo", &tmp.conf_err_lo },
+-        { "conf_err_hi", &tmp.conf_err_hi },
+-        { "scene_cut_thresh", &tmp.scene_cut_thresh },
+-        { "flow_scale", &tmp.flow_scale },
+-        { "sharpness", &tmp.sharpness },
+-        { "ycocg_gamma", &tmp.ycocg_gamma },
+-        { "photo_conf_lo", &tmp.photo_conf_lo },
+-        { "photo_conf_hi", &tmp.photo_conf_hi },
+-        { "occl_blend_weight", &tmp.occl_blend_weight },
+-        { "occl_safe_occl_thresh", &tmp.occl_safe_occl_thresh },
+-        { "occl_safe_err_thresh", &tmp.occl_safe_err_thresh },
+-        { "fallback_warp_err", &tmp.fallback_warp_err },
+-        { "particle_static_lo", &tmp.particle_static_lo },
+-        { "particle_static_hi", &tmp.particle_static_hi },
+-        { "particle_warp_lo", &tmp.particle_warp_lo },
+-        { "particle_warp_hi", &tmp.particle_warp_hi },
+-        { "particle_weight", &tmp.particle_weight },
+-        { "best4_early_out_sq", &tmp.best4_early_out_sq },
+-        { "hud_static_lo", &tmp.hud_static_lo },
+-        { "hud_static_hi", &tmp.hud_static_hi },
+-        { "hud_edge_lo", &tmp.hud_edge_lo },
+-        { "hud_edge_hi", &tmp.hud_edge_hi },
+-    };
++    FgParamSources_t tmpSources = pSources ? *pSources : FgParamSources_t{};
++    float *tmpArr = reinterpret_cast<float *>( &tmp );
++
++    std::unordered_map<std::string, size_t> fieldIdx;
++    fieldIdx.reserve( 40u );
++    for ( size_t i = 0; i < 40u; i++ )
++        fieldIdx[k_FgParamBounds[i].name] = i;
+ 
+     size_t pos = 0;
+     auto skipWs = [&]() {
+@@ -238,8 +248,8 @@ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &ou
+ 
+         if ( !seen.insert( key ).second )
+             return fail( "Duplicate key in fg_params.json: " + key );
+-        auto it = fields.find( key );
+-        if ( it == fields.end() )
++        auto it = fieldIdx.find( key );
++        if ( it == fieldIdx.end() )
+             return fail( "Unknown key in fg_params.json: " + key );
+ 
+         skipWs();
+@@ -258,7 +268,8 @@ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &ou
+             return fail( "Invalid or non-finite number for key: " + key );
+         pos = size_t( endPtr - s.c_str() );
+ 
+-        *( it->second ) = val;
++        tmpArr[it->second] = val;
++        tmpSources.set( it->second, FgParamSource::File );
+ 
+         skipWs();
+         if ( pos < s.size() && s[pos] == ',' )
+@@ -285,5 +296,25 @@ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &ou
+         return false;
+ 
+     out = tmp;
++    if ( pSources )
++        *pSources = tmpSources;
+     return true;
+ }
++
++inline std::string FormatFgParamsConfigJson( const FgTunableParams_t &p, const FgParamSources_t &src, int flowDiv, FgParamSource flowDivSrc )
++{
++    const float *arr = reinterpret_cast<const float *>( &p );
++    std::string out;
++    out.reserve( 2400u );
++    char buf[192];
++    std::snprintf( buf, sizeof( buf ), "{\"flow_div\":{\"value\":%d,\"source\":\"%s\"},\"params\":{", flowDiv, FgParamSourceName( flowDivSrc ) );
++    out += buf;
++    for ( size_t i = 0; i < 40u; i++ )
++    {
++        std::snprintf( buf, sizeof( buf ), "%s\"%s\":{\"value\":%.9g,\"source\":\"%s\"}",
++            ( i == 0u ? "" : "," ), k_FgParamBounds[i].name, double( arr[i] ), FgParamSourceName( src.sources[i] ) );
++        out += buf;
++    }
++    out += "}}";
++    return out;
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 4a5a08c..1ddacc2 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -877,6 +877,9 @@ int main(int argc, char **argv)
+ 	const char *pszFrameGenParamsPath = nullptr;
+ 	bool bPrintFgConfig = false;
+ 	bool bCliFgSceneCut = false, bCliFgFlowScale = false, bCliFgSharpness = false;
++	bool bCliFgFlowDiv = false, bPresetFgSharpness = false;
++	int nCliFgFlowDiv = 4;
++	FgParamSource eFgFlowDivSource = FgParamSource::Default;
+ 	float flCliFgSceneCut = 0.0f, flCliFgFlowScale = 1.0f, flCliFgSharpness = 0.0f;
+ 
+ 	int o;
+@@ -987,9 +990,11 @@ int main(int argc, char **argv)
+ 					flCliFgFlowScale = std::clamp( parse_float( optarg, opt_name ), 0.25f, 4.0f );
+ 				} else if (strcmp(opt_name, "frame-gen-flow-div") == 0) {
+ 					int div = parse_integer( optarg, opt_name );
+-					g_nFrameGenFlowDiv.store( ( div >= 4 ) ? 4 : 2 );
++					bCliFgFlowDiv = true;
++					nCliFgFlowDiv = ( div >= 4 ) ? 4 : 2;
+ 				} else if (strcmp(opt_name, "frame-gen-quality") == 0) {
+-					g_nFrameGenFlowDiv.store( ( strcmp( optarg, "ultra" ) == 0 ) ? 2 : 4 );
++					bCliFgFlowDiv = true;
++					nCliFgFlowDiv = ( strcmp( optarg, "ultra" ) == 0 ) ? 2 : 4;
+ 				} else if (strcmp(opt_name, "frame-gen-debug") == 0) {
+ 					g_eFrameGenDebug.store( parse_framegen_debug( optarg ) );
+ 				} else if (strcmp(opt_name, "frame-gen-sharpness") == 0) {
+@@ -1010,10 +1015,11 @@ int main(int argc, char **argv)
+ 				} else if (strcmp(opt_name, "frame-gen-print-config") == 0) {
+ 					bPrintFgConfig = true;
+ 				} else if (strcmp(opt_name, "frame-gen-preset") == 0) {
+-					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; g_bFrameGenLowLatency = false; }
+-					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; g_bFrameGenAutoBudget = true; }
++					eFgFlowDivSource = FgParamSource::Preset;
++					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; bPresetFgSharpness = true; g_bFrameGenLowLatency = false; }
++					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; bPresetFgSharpness = true; g_bFrameGenAutoBudget = true; }
+ 					else if ( strcmp( optarg, "low-latency" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_nFrameGenMultiplier.store( 2 ); g_bFrameGenLowLatency = true; }
+-					else { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.35f; }
++					else { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.35f; bPresetFgSharpness = true; }
+ 				} else if (strcmp(opt_name, "frame-gen-stats") == 0) {
+ 					g_bFrameGenStats = true;
+ 				} else if (strcmp(opt_name, "rt") == 0) {
+@@ -1066,10 +1072,18 @@ int main(int argc, char **argv)
+ 	// Steam preloads its overlay into us, but only the SDL backend can draw it.
+ 	// A ConVar or script override comes too late to unload it.
+ 	// Precedence rule: built-in defaults < --frame-gen-preset < --frame-gen-params < explicit CLI flags
++	// Seed g_fgParams from preset-resolved globals BEFORE loading JSON so partial JSON preserves preset values.
++	FgParamSources_t fgParamSources{};
++	g_fgParams.scene_cut_thresh = g_flFrameGenSceneCut;
++	g_fgParams.flow_scale       = g_flFrameGenFlowScale;
++	g_fgParams.sharpness        = g_flFrameGenSharpness;
++	if ( bPresetFgSharpness )
++		fgParamSources.setByName( "sharpness", FgParamSource::Preset );
++
+ 	if ( pszFrameGenParamsPath != nullptr )
+ 	{
+ 		std::string err;
+-		if ( !LoadFgParamsFromJsonFile( pszFrameGenParamsPath, g_fgParams, &err ) )
++		if ( !LoadFgParamsFromJsonFile( pszFrameGenParamsPath, g_fgParams, &err, &fgParamSources ) )
+ 		{
+ 			fprintf( stderr, "gamescope: %s\n", err.c_str() );
+ 			exit( 1 );
+@@ -1078,20 +1092,14 @@ int main(int argc, char **argv)
+ 		g_flFrameGenFlowScale = g_fgParams.flow_scale;
+ 		g_flFrameGenSharpness = g_fgParams.sharpness;
+ 	}
+-	else
+-	{
+-		// Preserve preset values (e.g. --frame-gen-preset quality -> sharpness 0.40) into g_fgParams
+-		g_fgParams.scene_cut_thresh = g_flFrameGenSceneCut;
+-		g_fgParams.flow_scale       = g_flFrameGenFlowScale;
+-		g_fgParams.sharpness        = g_flFrameGenSharpness;
+-	}
+-	if ( bCliFgSceneCut )   { g_fgParams.scene_cut_thresh = flCliFgSceneCut; g_flFrameGenSceneCut = flCliFgSceneCut; }
+-	if ( bCliFgFlowScale )  { g_fgParams.flow_scale = flCliFgFlowScale; g_flFrameGenFlowScale = flCliFgFlowScale; }
+-	if ( bCliFgSharpness )  { g_fgParams.sharpness = flCliFgSharpness; g_flFrameGenSharpness = flCliFgSharpness; }
++	if ( bCliFgFlowDiv )   { g_nFrameGenFlowDiv.store( nCliFgFlowDiv ); eFgFlowDivSource = FgParamSource::Cli; }
++	if ( bCliFgSceneCut )  { g_fgParams.scene_cut_thresh = flCliFgSceneCut; g_flFrameGenSceneCut = flCliFgSceneCut; fgParamSources.setByName( "scene_cut_thresh", FgParamSource::Cli ); }
++	if ( bCliFgFlowScale ) { g_fgParams.flow_scale = flCliFgFlowScale; g_flFrameGenFlowScale = flCliFgFlowScale; fgParamSources.setByName( "flow_scale", FgParamSource::Cli ); }
++	if ( bCliFgSharpness ) { g_fgParams.sharpness = flCliFgSharpness; g_flFrameGenSharpness = flCliFgSharpness; fgParamSources.setByName( "sharpness", FgParamSource::Cli ); }
+ 	if ( bPrintFgConfig )
+ 	{
+-		printf( "{\"flow_div\":%d,\"scene_cut\":%.4f,\"flow_scale\":%.4f,\"sharpness\":%.4f,\"ycocg_gamma\":%.4f}\n",
+-			g_nFrameGenFlowDiv.load(), g_flFrameGenSceneCut, g_flFrameGenFlowScale, g_flFrameGenSharpness, g_fgParams.ycocg_gamma );
++		std::string cfgJson = FormatFgParamsConfigJson( g_fgParams, fgParamSources, g_nFrameGenFlowDiv.load(), eFgFlowDivSource );
++		printf( "%s\n", cfgJson.c_str() );
+ 		return 0;
+ 	}
+ 
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index c267f2d..4e29abb 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4286,9 +4286,15 @@ struct FrameGenPushData_t
+ 	}
+ };
+ 
+-static_assert( sizeof( FrameGenLumaPushData_t ) <= 256u, "FrameGenLumaPushData_t exceeds 256-byte UBO" );
+-static_assert( sizeof( FrameGenFlowPushData_t ) <= 256u, "FrameGenFlowPushData_t exceeds 256-byte UBO" );
+-static_assert( sizeof( FrameGenPushData_t )     <= 256u, "FrameGenPushData_t exceeds 256-byte UBO" );
++// Production uploadConstants() allocates from CVulkanDevice::m_uploadBuffer (upload_buffer_size = 1920*1080*4 B)
++// via uploadBufferData(sizeof(data)) aligned to m_uUploadAlignment (max(16, minUniformBufferOffsetAlignment))
++// and binds binding 0 as VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER with range = VK_WHOLE_SIZE (Vulkan min maxUniformBufferRange = 16384 B).
++// Keeping each FrameGen UBO <= 256 B guarantees parity with fg_headless_runner's 256 B UBO slot and fits within one 256 B ring slot.
++static constexpr size_t k_nFrameGenUboParityLimit = 256u;
++static_assert( k_nFrameGenUboParityLimit <= CVulkanDevice::upload_buffer_size && k_nFrameGenUboParityLimit <= 16384u, "UBO parity limit exceeds Vulkan UBO ring/range" );
++static_assert( sizeof( FrameGenLumaPushData_t ) <= k_nFrameGenUboParityLimit, "FrameGenLumaPushData_t exceeds 256-byte UBO slot" );
++static_assert( sizeof( FrameGenFlowPushData_t ) <= k_nFrameGenUboParityLimit, "FrameGenFlowPushData_t exceeds 256-byte UBO slot" );
++static_assert( sizeof( FrameGenPushData_t )     <= k_nFrameGenUboParityLimit, "FrameGenPushData_t exceeds 256-byte UBO slot" );
+ 
+ static std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
+ static std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
+diff --git a/src/shaders/cs_framegen.comp b/src/shaders/cs_framegen.comp
+index b145f86..7f68cfd 100644
+--- a/src/shaders/cs_framegen.comp
++++ b/src/shaders/cs_framegen.comp
+@@ -23,7 +23,7 @@ uniform layers_t {
+     float u_alpha;          // interpolation factor in (0.0, 1.0)
+     float u_sceneCutThresh; // luma delta threshold for scene-cut fallback
+     float u_flowScale;      // motion vector scale factor
+-    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion
++    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion, 5 = param echo
+     float u_sharpness;      // synthetic frame RCAS-lite sharpness (0.0..1.0)
+     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
+     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
+@@ -158,6 +158,26 @@ void main()
+     if (pos.x >= u_width || pos.y >= u_height)
+         return;
+ 
++    if (u_debugMode == 5u)
++    {
++        if (pos.y == 0u && pos.x < 40u)
++        {
++            uint bits = fgParamEchoBits(u_p, pos.x);
++            vec4 enc = vec4(
++                float( bits         & 0xFFu),
++                float((bits >> 8u)  & 0xFFu),
++                float((bits >> 16u) & 0xFFu),
++                float((bits >> 24u) & 0xFFu)
++            ) / 255.0;
++            imageStore(dst, ivec2(pos), enc);
++        }
++        else
++        {
++            imageStore(dst, ivec2(pos), vec4(0.0, 0.0, 0.0, 1.0));
++        }
++        return;
++    }
++
+     vec2 invSize = 1.0 / vec2(u_width, u_height);
+     vec2 uv = (vec2(pos) + 0.5) * invSize;
+ 
+diff --git a/src/shaders/cs_framegen_fp16.comp b/src/shaders/cs_framegen_fp16.comp
+index be5818f..d563fe0 100644
+--- a/src/shaders/cs_framegen_fp16.comp
++++ b/src/shaders/cs_framegen_fp16.comp
+@@ -24,7 +24,7 @@ uniform layers_t {
+     float u_alpha;          // interpolation factor in (0.0, 1.0)
+     float u_sceneCutThresh; // luma delta threshold for scene-cut fallback
+     float u_flowScale;      // motion vector scale factor
+-    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion
++    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion, 5 = param echo
+     float u_sharpness;      // synthetic frame RCAS-lite sharpness (0.0..1.0)
+     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
+     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
+@@ -154,6 +154,26 @@ void main()
+     if (pos.x >= u_width || pos.y >= u_height)
+         return;
+ 
++    if (u_debugMode == 5u)
++    {
++        if (pos.y == 0u && pos.x < 40u)
++        {
++            uint bits = fgParamEchoBits(u_p, pos.x);
++            vec4 enc = vec4(
++                float( bits         & 0xFFu),
++                float((bits >> 8u)  & 0xFFu),
++                float((bits >> 16u) & 0xFFu),
++                float((bits >> 24u) & 0xFFu)
++            ) / 255.0;
++            imageStore(dst, ivec2(pos), enc);
++        }
++        else
++        {
++            imageStore(dst, ivec2(pos), vec4(0.0, 0.0, 0.0, 1.0));
++        }
++        return;
++    }
++
+     vec2 invSize = 1.0 / vec2(u_width, u_height);
+     vec2 uv = (vec2(pos) + 0.5) * invSize;
+     float16_t alpha = float16_t(u_alpha);
+diff --git a/src/shaders/fg_params_block.h b/src/shaders/fg_params_block.h
+index af3cbcd..8c6f98a 100644
+--- a/src/shaders/fg_params_block.h
++++ b/src/shaders/fg_params_block.h
+@@ -51,4 +51,55 @@ struct FgParams_t {
+     float hud_edge_hi;            // default: 0.22
+ };
+ 
++
++// Bit-exact IEEE-754 float32 accessor for --debug-param-echo (u_debugMode == 5u).
++// Field indices 0..39 match FgParams_t and k_FgParamBounds[40] identically.
++uint fgParamEchoBits(FgParams_t p, uint idx) {
++    float v = 0.0;
++    switch (idx) {
++        case 0u:  v = p.census_eps_min; break;
++        case 1u:  v = p.census_eps_max; break;
++        case 2u:  v = p.census_noise_gain; break;
++        case 3u:  v = p.pyramid_census_eps; break;
++        case 4u:  v = p.census_cost_weight; break;
++        case 5u:  v = p.luma_cost_weight; break;
++        case 6u:  v = p.zero_flow_prior; break;
++        case 7u:  v = p.temporal_flow_prior; break;
++        case 8u:  v = p.neighbor_smooth_weight; break;
++        case 9u:  v = p.dis_grad_reg; break;
++        case 10u: v = p.lk_clamp; break;
++        case 11u: v = p.temporal_gate; break;
++        case 12u: v = p.temporal_blend; break;
++        case 13u: v = p.occl_err_lo; break;
++        case 14u: v = p.occl_err_hi; break;
++        case 15u: v = p.occl_div_weight; break;
++        case 16u: v = p.div_lo; break;
++        case 17u: v = p.div_hi; break;
++        case 18u: v = p.conf_err_lo; break;
++        case 19u: v = p.conf_err_hi; break;
++        case 20u: v = p.scene_cut_thresh; break;
++        case 21u: v = p.flow_scale; break;
++        case 22u: v = p.sharpness; break;
++        case 23u: v = p.ycocg_gamma; break;
++        case 24u: v = p.photo_conf_lo; break;
++        case 25u: v = p.photo_conf_hi; break;
++        case 26u: v = p.occl_blend_weight; break;
++        case 27u: v = p.occl_safe_occl_thresh; break;
++        case 28u: v = p.occl_safe_err_thresh; break;
++        case 29u: v = p.fallback_warp_err; break;
++        case 30u: v = p.particle_static_lo; break;
++        case 31u: v = p.particle_static_hi; break;
++        case 32u: v = p.particle_warp_lo; break;
++        case 33u: v = p.particle_warp_hi; break;
++        case 34u: v = p.particle_weight; break;
++        case 35u: v = p.best4_early_out_sq; break;
++        case 36u: v = p.hud_static_lo; break;
++        case 37u: v = p.hud_static_hi; break;
++        case 38u: v = p.hud_edge_lo; break;
++        case 39u: v = p.hud_edge_hi; break;
++        default:  return 0u;
++    }
++    return floatBitsToUint(v);
++}
++
+ #endif

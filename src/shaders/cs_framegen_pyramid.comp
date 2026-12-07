@@ -4,6 +4,7 @@
 #extension GL_EXT_scalar_block_layout : require
 
 #include "descriptor_set.h"
+#include "fg_params_block.h"
 
 // Pass 1A-Pyr (v8): Ultra-fast 2x RG8_UNORM pyramid downsample (1/4 -> 1/8 -> 1/16 res).
 // Builds genuine blurred luma + smoothed 8-bit Census at 1/8 (64 KB) and 1/16 (16 KB) resolution (~0.04ms total).
@@ -18,6 +19,7 @@ uniform layers_t {
     uint u_dstHeight;
     uint u_srcWidth;
     uint u_srcHeight;
+    FgParams_t u_p;
 };
 
 // s_samplers[0] = finer RG8_UNORM level (bound linear so R channel bilinearly averages 2x2)
@@ -53,7 +55,7 @@ void main()
         1.0 * s_pyr[cy + 1u][cx - 1u] + 2.0 * s_pyr[cy + 1u][cx] + 1.0 * s_pyr[cy + 1u][cx + 1u]
     ) * (1.0 / 16.0);
 
-    const float eps = 0.015;
+    float eps = u_p.pyramid_census_eps;
     uint bits = 0u;
     if (s_pyr[cy - 1u][cx - 1u] > lCenter + eps) bits |= (1u << 0u);
     if (s_pyr[cy - 1u][cx     ] > lCenter + eps) bits |= (1u << 1u);

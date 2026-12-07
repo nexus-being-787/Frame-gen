@@ -395,6 +395,81 @@ def latency_estimate_ms(base_fps: float, gpu_total_ms: float) -> dict[str, Any]:
     }
 
 
+
+def _median_dis_step(a_bgr: np.ndarray, b_bgr: np.ndarray) -> tuple[float, float]:
+    """Fast median optical-flow displacement (dx, dy) in pixels between two consecutive frames."""
+    ya = np.clip(rgb_to_luma(to_rgb_f32(a_bgr)), 0, 255).astype(np.uint8)
+    yb = np.clip(rgb_to_luma(to_rgb_f32(b_bgr)), 0, 255).astype(np.uint8)
+    h, w = ya.shape
+    scale = 1.0
+    if w > 320:
+        scale = w / 320.0
+        ya = cv2.resize(ya, (320, max(16, int(round(h / scale)))), interpolation=cv2.INTER_AREA)
+        yb = cv2.resize(yb, (320, max(16, int(round(h / scale)))), interpolation=cv2.INTER_AREA)
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+    flow = dis.calc(ya, yb, None)
+    dx = float(np.median(flow[:, :, 0])) * scale
+    dy = float(np.median(flow[:, :, 1])) * scale
+    return (dx, dy)
+
+
+def turn_judder(
+    real_frames: Sequence[np.ndarray],
+    gen_frames: Sequence[np.ndarray],
+    gt_frames: Sequence[np.ndarray] | None = None,
+) -> dict[str, float]:
+    """Measure smoothness of generated camera-turn motion vs ground truth (lower is smoother).
+
+    Constructs the 60 Hz display stream [R0, G0, R1, G1, ..., Rn] and computes:
+      - turn_step_alternation: 0..1 reference-free judder (0 = even 50/50 motion split; 1 = duplicate/skip stutter).
+      - turn_judder_px       : mean |v_disp - v_gt| in px/frame across all 60 Hz steps (when gt_frames given).
+      - turn_judder_ratio    : turn_judder_px / (mean |v_gt| + eps).
+    """
+    n = len(gen_frames)
+    if len(real_frames) != n + 1 or n == 0:
+        raise ValueError("turn_judder expects len(real_frames) == len(gen_frames) + 1")
+
+    disp_stream: list[np.ndarray] = []
+    for i in range(n):
+        disp_stream.append(real_frames[i])
+        disp_stream.append(gen_frames[i])
+    disp_stream.append(real_frames[-1])
+
+    v_disp = [_median_dis_step(disp_stream[k], disp_stream[k + 1]) for k in range(len(disp_stream) - 1)]
+
+    # Reference-free 30 Hz step-size alternation across each (R_i -> G_i, G_i -> R_{i+1}) pair
+    alts = []
+    for i in range(n):
+        m1 = math.hypot(*v_disp[2 * i])
+        m2 = math.hypot(*v_disp[2 * i + 1])
+        denom = m1 + m2
+        if denom > 0.25:
+            alts.append(abs(m1 - m2) / denom)
+    step_alt = float(np.mean(alts)) if alts else 0.0
+
+    out: dict[str, float] = {
+        "turn_step_alternation": step_alt,
+        "turn_judder_px": float("nan"),
+        "turn_judder_ratio": float("nan"),
+    }
+
+    if gt_frames is not None and len(gt_frames) == n:
+        gt_stream: list[np.ndarray] = []
+        for i in range(n):
+            gt_stream.append(real_frames[i])
+            gt_stream.append(gt_frames[i])
+        gt_stream.append(real_frames[-1])
+        v_gt = [_median_dis_step(gt_stream[k], gt_stream[k + 1]) for k in range(len(gt_stream) - 1)]
+        errs = [math.hypot(vd[0] - vg[0], vd[1] - vg[1]) for vd, vg in zip(v_disp, v_gt)]
+        gt_mags = [math.hypot(vg[0], vg[1]) for vg in v_gt]
+        j_px = float(np.mean(errs))
+        mean_gt = float(np.mean(gt_mags))
+        out["turn_judder_px"] = j_px
+        out["turn_judder_ratio"] = float(j_px / max(mean_gt, 1e-3))
+
+    return out
+
+
 def evaluate_sequence_symptoms(
     real_frames: Sequence[np.ndarray],
     gen_frames: Sequence[np.ndarray],
@@ -441,5 +516,6 @@ def evaluate_sequence_symptoms(
         "ssim": mean_key("ssim"),
     }
     summary.update(temporal_pulsing(real_frames, gen_frames))
+    summary.update(turn_judder(real_frames, gen_frames, gt_frames))
     summary.update(latency_estimate_ms(base_fps, gpu_total_ms))
     return {"summary": summary, "per_frame": per_frame}

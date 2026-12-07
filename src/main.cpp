@@ -85,7 +85,11 @@ const struct option *gamescope_options = (struct option[]){
 	{ "frame-gen-auto-budget", no_argument, nullptr, 0 },
 	{ "frame-gen-preset", required_argument, nullptr, 0 },
 	{ "frame-gen-mask", required_argument, nullptr, 0 },
+	{ "frame-gen-params", required_argument, nullptr, 0 },
+	{ "frame-gen-print-config", no_argument, nullptr, 0 },
 	{ "frame-gen-stats", no_argument, nullptr, 0 },
+	{ "frame-gen-stats-json", required_argument, nullptr, 0 },
+	{ "frame-gen-force-vsync", no_argument, nullptr, 0 },
 	{ "rt", no_argument, nullptr, 0 },
 	{ "prefer-vk-device", required_argument, 0 },
 	{ "expose-wayland", no_argument, 0 },
@@ -214,7 +218,10 @@ const char usage[] =
 	"  --frame-gen-auto-budget        closed-loop auto-quality with hysteresis to stay under 3.5ms GPU budget\n"
 	"  --frame-gen-preset             preset profile (quality, balanced, performance, low-latency)\n"
 	"  --frame-gen-mask               static HUD rect in normalized 0..1 coords: x,y,w,h (e.g. 0.80,0.75,0.20,0.25)\n"
+	"  --frame-gen-params             load tunable FrameGen shader constants from fg_params.json\n"
 	"  --frame-gen-stats              log per-pass Vulkan GPU timestamps for frame-gen flow & warp\n"
+	"  --frame-gen-stats-json         write live flip-timing, flips_off_vblank & frametime JSON stats to path\n"
+	"  --frame-gen-force-vsync        force strictly vblank-synced flips (block async/immediate & VRR off-vblank flips in FG mode)\n"
 	"  --expose-wayland               support wayland clients using xdg-shell\n"
 	"  -s, --mouse-sensitivity        multiply mouse movement by given decimal number\n"
 	"  --backend                      select rendering backend\n"
@@ -370,6 +377,9 @@ bool g_bFrameGenAdaptive = true;
 bool g_bFrameGenAutoBudget = false;
 float g_flFrameGenMask[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 const char *g_sFrameGenCsvPath = nullptr;
+const char *g_sFrameGenStatsJsonPath = nullptr;
+bool g_bFrameGenForceVsync = false;
+FgTunableParams_t g_fgParams{};
 
 static void framegen_notify( const char *pszMsg )
 {
@@ -870,6 +880,14 @@ int main(int argc, char **argv)
 
 	gamescope::GamescopeBackend eCurrentBackend = gamescope::GamescopeBackend::Auto;
 
+	const char *pszFrameGenParamsPath = nullptr;
+	bool bPrintFgConfig = false;
+	bool bCliFgSceneCut = false, bCliFgFlowScale = false, bCliFgSharpness = false;
+	bool bCliFgFlowDiv = false, bPresetFgSharpness = false;
+	int nCliFgFlowDiv = 4;
+	FgParamSource eFgFlowDivSource = FgParamSource::Default;
+	float flCliFgSceneCut = 0.0f, flCliFgFlowScale = 1.0f, flCliFgSharpness = 0.0f;
+
 	int o;
 	int opt_index = -1;
 	while ((o = getopt_long(argc, argv, gamescope_optstring, gamescope_options, &opt_index)) != -1)
@@ -971,18 +989,23 @@ int main(int argc, char **argv)
 					int mult = parse_integer( optarg, opt_name );
 					g_nFrameGenMultiplier.store( std::clamp( mult, 2, 4 ) );
 				} else if (strcmp(opt_name, "frame-gen-scene-cut") == 0) {
-					g_flFrameGenSceneCut = std::clamp( parse_float( optarg, opt_name ), 0.02f, 1.0f );
+					bCliFgSceneCut = true;
+					flCliFgSceneCut = std::clamp( parse_float( optarg, opt_name ), 0.02f, 1.0f );
 				} else if (strcmp(opt_name, "frame-gen-flow-scale") == 0) {
-					g_flFrameGenFlowScale = std::clamp( parse_float( optarg, opt_name ), 0.25f, 4.0f );
+					bCliFgFlowScale = true;
+					flCliFgFlowScale = std::clamp( parse_float( optarg, opt_name ), 0.25f, 4.0f );
 				} else if (strcmp(opt_name, "frame-gen-flow-div") == 0) {
 					int div = parse_integer( optarg, opt_name );
-					g_nFrameGenFlowDiv.store( ( div >= 4 ) ? 4 : 2 );
+					bCliFgFlowDiv = true;
+					nCliFgFlowDiv = ( div >= 4 ) ? 4 : 2;
 				} else if (strcmp(opt_name, "frame-gen-quality") == 0) {
-					g_nFrameGenFlowDiv.store( ( strcmp( optarg, "ultra" ) == 0 ) ? 2 : 4 );
+					bCliFgFlowDiv = true;
+					nCliFgFlowDiv = ( strcmp( optarg, "ultra" ) == 0 ) ? 2 : 4;
 				} else if (strcmp(opt_name, "frame-gen-debug") == 0) {
 					g_eFrameGenDebug.store( parse_framegen_debug( optarg ) );
 				} else if (strcmp(opt_name, "frame-gen-sharpness") == 0) {
-					g_flFrameGenSharpness = std::clamp( parse_float( optarg, opt_name ), 0.0f, 1.0f );
+					bCliFgSharpness = true;
+					flCliFgSharpness = std::clamp( parse_float( optarg, opt_name ), 0.0f, 1.0f );
 				} else if (strcmp(opt_name, "frame-gen-low-latency") == 0) {
 					g_bFrameGenLowLatency = true;
 				} else if (strcmp(opt_name, "frame-gen-no-adaptive") == 0) {
@@ -993,13 +1016,22 @@ int main(int argc, char **argv)
 					g_bFrameGenAutoBudget = true;
 				} else if (strcmp(opt_name, "frame-gen-mask") == 0) {
 					sscanf( optarg, "%f,%f,%f,%f", &g_flFrameGenMask[0], &g_flFrameGenMask[1], &g_flFrameGenMask[2], &g_flFrameGenMask[3] );
+				} else if (strcmp(opt_name, "frame-gen-params") == 0) {
+					pszFrameGenParamsPath = optarg;
+				} else if (strcmp(opt_name, "frame-gen-print-config") == 0) {
+					bPrintFgConfig = true;
 				} else if (strcmp(opt_name, "frame-gen-preset") == 0) {
-					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; g_bFrameGenLowLatency = false; }
-					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; g_bFrameGenAutoBudget = true; }
+					eFgFlowDivSource = FgParamSource::Preset;
+					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; bPresetFgSharpness = true; g_bFrameGenLowLatency = false; }
+					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; bPresetFgSharpness = true; g_bFrameGenAutoBudget = true; }
 					else if ( strcmp( optarg, "low-latency" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_nFrameGenMultiplier.store( 2 ); g_bFrameGenLowLatency = true; }
-					else { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.35f; }
+					else { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.35f; bPresetFgSharpness = true; }
 				} else if (strcmp(opt_name, "frame-gen-stats") == 0) {
 					g_bFrameGenStats = true;
+				} else if (strcmp(opt_name, "frame-gen-stats-json") == 0) {
+					g_sFrameGenStatsJsonPath = optarg;
+				} else if (strcmp(opt_name, "frame-gen-force-vsync") == 0) {
+					g_bFrameGenForceVsync = true;
 				} else if (strcmp(opt_name, "rt") == 0) {
 					g_bRt = true;
 				} else if (strcmp(opt_name, "prefer-vk-device") == 0) {
@@ -1049,6 +1081,38 @@ int main(int argc, char **argv)
 
 	// Steam preloads its overlay into us, but only the SDL backend can draw it.
 	// A ConVar or script override comes too late to unload it.
+	// Precedence rule: built-in defaults < --frame-gen-preset < --frame-gen-params < explicit CLI flags
+	// Seed g_fgParams from preset-resolved globals BEFORE loading JSON so partial JSON preserves preset values.
+	FgParamSources_t fgParamSources{};
+	g_fgParams.scene_cut_thresh = g_flFrameGenSceneCut;
+	g_fgParams.flow_scale       = g_flFrameGenFlowScale;
+	g_fgParams.sharpness        = g_flFrameGenSharpness;
+	if ( bPresetFgSharpness )
+		fgParamSources.setByName( "sharpness", FgParamSource::Preset );
+
+	if ( pszFrameGenParamsPath != nullptr )
+	{
+		std::string err;
+		if ( !LoadFgParamsFromJsonFile( pszFrameGenParamsPath, g_fgParams, &err, &fgParamSources ) )
+		{
+			fprintf( stderr, "gamescope: %s\n", err.c_str() );
+			exit( 1 );
+		}
+		g_flFrameGenSceneCut  = g_fgParams.scene_cut_thresh;
+		g_flFrameGenFlowScale = g_fgParams.flow_scale;
+		g_flFrameGenSharpness = g_fgParams.sharpness;
+	}
+	if ( bCliFgFlowDiv )   { g_nFrameGenFlowDiv.store( nCliFgFlowDiv ); eFgFlowDivSource = FgParamSource::Cli; }
+	if ( bCliFgSceneCut )  { g_fgParams.scene_cut_thresh = flCliFgSceneCut; g_flFrameGenSceneCut = flCliFgSceneCut; fgParamSources.setByName( "scene_cut_thresh", FgParamSource::Cli ); }
+	if ( bCliFgFlowScale ) { g_fgParams.flow_scale = flCliFgFlowScale; g_flFrameGenFlowScale = flCliFgFlowScale; fgParamSources.setByName( "flow_scale", FgParamSource::Cli ); }
+	if ( bCliFgSharpness ) { g_fgParams.sharpness = flCliFgSharpness; g_flFrameGenSharpness = flCliFgSharpness; fgParamSources.setByName( "sharpness", FgParamSource::Cli ); }
+	if ( bPrintFgConfig )
+	{
+		std::string cfgJson = FormatFgParamsConfigJson( g_fgParams, fgParamSources, g_nFrameGenFlowDiv.load(), eFgFlowDivSource );
+		printf( "%s\n", cfgJson.c_str() );
+		return 0;
+	}
+
 	gamescope::GamescopeBackend eLaunchBackend = eCurrentBackend;
 	if ( eLaunchBackend == gamescope::GamescopeBackend::Auto )
 		eLaunchBackend = auto_select_backend();

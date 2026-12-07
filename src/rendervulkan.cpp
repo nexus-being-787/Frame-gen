@@ -33,6 +33,7 @@
 #include "wlr_end.hpp"
 
 #include "rendervulkan.hpp"
+#include "fg_telemetry.hpp"
 #include "main.hpp"
 #include "steamcompmgr.hpp"
 #include "log.hpp"
@@ -1708,6 +1709,13 @@ void CVulkanCmdBuffer::bindTarget(gamescope::Rc<CVulkanTexture> target)
 		m_textureRefs.emplace_back(std::move(target));
 }
 
+void CVulkanCmdBuffer::bindAuxTarget(gamescope::Rc<CVulkanTexture> target)
+{
+	m_auxTarget = target.get();
+	if (target)
+		m_textureRefs.emplace_back(std::move(target));
+}
+
 void CVulkanCmdBuffer::clearState()
 {
 	for (auto& texture : m_boundTextures)
@@ -1717,6 +1725,7 @@ void CVulkanCmdBuffer::clearState()
 		sampler = {};
 
 	m_target = nullptr;
+	m_auxTarget = nullptr;
 	m_useSrgb.reset();
 }
 
@@ -1744,6 +1753,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 	}
 	assert(m_target != nullptr);
 	prepareDestImage(m_target);
+	if (m_auxTarget)
+		prepareDestImage(m_auxTarget);
 	insertBarrier();
 
 	VkDescriptorSet descriptorSet = m_device->descriptorSet( this );
@@ -1870,6 +1881,11 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 	{
 		targetDescriptors[0].imageView = m_target->srgbView();
 		targetDescriptors[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		if (m_auxTarget)
+		{
+			targetDescriptors[1].imageView = m_auxTarget->linearView() ? m_auxTarget->linearView() : m_auxTarget->srgbView();
+			targetDescriptors[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		}
 	}
 	else
 	{
@@ -1887,6 +1903,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 	m_device->vk.CmdDispatch(m_cmdBuffer, x, y, z);
 
 	markDirty(m_target);
+	if (m_auxTarget)
+		markDirty(m_auxTarget);
 }
 
 void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst)
@@ -3740,6 +3758,7 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 			&& g_output.frameGenLuma16[1] != nullptr
 			&& g_output.frameGenFlow[0] != nullptr
 			&& g_output.frameGenFlow[1] != nullptr
+			&& g_output.frameGenMeta != nullptr
 			&& g_output.frameGenInterp != nullptr
 			&& width == g_output.frameGenHistory[0]->width()
 			&& height == g_output.frameGenHistory[0]->height()
@@ -3807,6 +3826,14 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 			g_output.frameGenFlow[1] = nullptr;
 			return false;
 		}
+	}
+
+	g_output.frameGenMeta = new CVulkanTexture();
+	if ( !g_output.frameGenMeta->BInit( 1u, 1u, 1u, DRM_FORMAT_ABGR16161616F, createFlags, nullptr ) )
+	{
+		vk_log.errorf( "failed to create 1x1 framegen meta texture" );
+		g_output.frameGenMeta = nullptr;
+		return false;
 	}
 
 	g_output.frameGenInterp = new CVulkanTexture();
@@ -4239,9 +4266,10 @@ struct FrameGenLumaPushData_t
 	uint32_t u_lumaHeight;
 	uint32_t u_fullWidth;
 	uint32_t u_fullHeight;
+	FgTunableParams_t u_p;
 
 	FrameGenLumaPushData_t(uint32_t lw, uint32_t lh, uint32_t fw, uint32_t fh)
-		: u_lumaWidth(lw), u_lumaHeight(lh), u_fullWidth(fw), u_fullHeight(fh)
+		: u_lumaWidth(lw), u_lumaHeight(lh), u_fullWidth(fw), u_fullHeight(fh), u_p(g_fgParams)
 	{
 	}
 };
@@ -4256,9 +4284,10 @@ struct FrameGenFlowPushData_t
 	float    u_flowScale;
 	uint32_t u_flowDiv;
 	uint32_t u_hasPrevFlow;
+	FgTunableParams_t u_p;
 
 	FrameGenFlowPushData_t(uint32_t fw, uint32_t fh, uint32_t w, uint32_t h, float sceneCut, float flowScale, uint32_t div, uint32_t hasPrevFlow)
-		: u_flowWidth(fw), u_flowHeight(fh), u_fullWidth(w), u_fullHeight(h), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_flowDiv(div), u_hasPrevFlow(hasPrevFlow)
+		: u_flowWidth(fw), u_flowHeight(fh), u_fullWidth(w), u_fullHeight(h), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_flowDiv(div), u_hasPrevFlow(hasPrevFlow), u_p(g_fgParams)
 	{
 	}
 };
@@ -4276,9 +4305,10 @@ struct FrameGenPushData_t
 	float    u_flowMs;
 	float    u_warpMs;
 	float    u_hudMask[4];
+	FgTunableParams_t u_p;
 
 	FrameGenPushData_t(uint32_t w, uint32_t h, uint32_t mode, float alpha, float sceneCut, float flowScale, uint32_t debugMode = 0u, float sharpness = 0.35f, float flowMs = 0.0f, float warpMs = 0.0f)
-		: u_width(w), u_height(h), u_mode(mode), u_alpha(alpha), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_debugMode(debugMode), u_sharpness(sharpness), u_flowMs(flowMs), u_warpMs(warpMs)
+		: u_width(w), u_height(h), u_mode(mode), u_alpha(alpha), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_debugMode(debugMode), u_sharpness(sharpness), u_flowMs(flowMs), u_warpMs(warpMs), u_p(g_fgParams)
 	{
 		u_hudMask[0] = g_flFrameGenMask[0];
 		u_hudMask[1] = g_flFrameGenMask[1];
@@ -4287,8 +4317,18 @@ struct FrameGenPushData_t
 	}
 };
 
-static std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
-static std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
+// Production uploadConstants() allocates from CVulkanDevice::m_uploadBuffer (upload_buffer_size = 1920*1080*4 B)
+// via uploadBufferData(sizeof(data)) aligned to m_uUploadAlignment (max(16, minUniformBufferOffsetAlignment))
+// and binds binding 0 as VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER with range = VK_WHOLE_SIZE (Vulkan min maxUniformBufferRange = 16384 B).
+// Keeping each FrameGen UBO <= 256 B guarantees parity with fg_headless_runner's 256 B UBO slot and fits within one 256 B ring slot.
+static constexpr size_t k_nFrameGenUboParityLimit = 256u;
+static_assert( k_nFrameGenUboParityLimit <= CVulkanDevice::upload_buffer_size && k_nFrameGenUboParityLimit <= 16384u, "UBO parity limit exceeds Vulkan UBO ring/range" );
+static_assert( sizeof( FrameGenLumaPushData_t ) <= k_nFrameGenUboParityLimit, "FrameGenLumaPushData_t exceeds 256-byte UBO slot" );
+static_assert( sizeof( FrameGenFlowPushData_t ) <= k_nFrameGenUboParityLimit, "FrameGenFlowPushData_t exceeds 256-byte UBO slot" );
+static_assert( sizeof( FrameGenPushData_t )     <= k_nFrameGenUboParityLimit, "FrameGenPushData_t exceeds 256-byte UBO slot" );
+
+std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
+std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
 
 struct RcasPushData_t
 {
@@ -4585,6 +4625,11 @@ namespace
 			{
 				Add( p.pszKeyPre, ulResults[ 0 ], ulResults[ 2 ] );
 				Add( p.pszKeyPost, ulResults[ 2 ], ulResults[ 4 ] );
+				if ( strcmp( p.pszKeyPre, "framegen warp" ) == 0 )
+				{
+					const float flWarpMs = float( double( ( ulResults[ 2 ] - ulResults[ 0 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
+					FgTelemetryRecordGpuPassMs( -1.0f, -1.0f, -1.0f, flWarpMs );
+				}
 			}
 			t.pending.pop_front();
 		}
@@ -4644,7 +4689,7 @@ namespace
 	// Returns the slot whose end timestamp the caller writes before submit.
 	std::optional<uint32_t> CompositeTimingBegin( CVulkanCmdBuffer *pCmdBuffer )
 	{
-		const bool bWantFgTiming = g_bFrameGenStats || g_bFrameGenAutoBudget || ( g_eFrameGenDebug.load() != GamescopeFrameGenDebug::OFF );
+		const bool bWantFgTiming = g_bFrameGenStats || ( g_sFrameGenStatsJsonPath != nullptr ) || g_bFrameGenAutoBudget || ( g_eFrameGenDebug.load() != GamescopeFrameGenDebug::OFF );
 		if ( ( !composite_timing_log.Enabled( LOG_DEBUG ) && !bWantFgTiming ) || !CompositeTimingInit() )
 			return std::nullopt;
 
@@ -4677,6 +4722,284 @@ namespace
 		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * 3 + ( bMid ? 2 : 1 ) );
 		t.pending.push_back( { uSlot, pszKey, bMid ? pszKeyPre : nullptr, bMid ? pszKeyPost : nullptr, 0 } );
 	}
+
+	struct FgPrepTiming_t
+	{
+		static constexpr uint32_t k_uSlots = 16;
+		static constexpr uint32_t k_uQueriesPerSlot = 4; // 0=start, 1=after luma, 2=after pyramid, 3=after flow
+		VkQueryPool pool = VK_NULL_HANDLE;
+		bool bInitialized = false;
+		double flPeriodNs = 0.0;
+		uint64_t ulValidMask = ~0ull;
+		uint32_t uNextSlot = 0;
+
+		struct Pending_t
+		{
+			uint32_t uSlot;
+			uint64_t ulSeqNo;
+			bool bRanFlow;
+		};
+		std::deque<Pending_t> pending;
+	};
+	FgPrepTiming_t g_FgPrepTiming;
+
+	bool FgPrepTimingInit()
+	{
+		FgPrepTiming_t &t = g_FgPrepTiming;
+		if ( t.bInitialized )
+			return t.pool != VK_NULL_HANDLE;
+		t.bInitialized = true;
+
+		if ( !CompositeTimingInit() )
+			return false;
+		t.flPeriodNs = g_CompositeTiming.flPeriodNs;
+		t.ulValidMask = g_CompositeTiming.ulValidMask;
+
+		VkQueryPoolCreateInfo info = {
+			.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+			.queryType = VK_QUERY_TYPE_TIMESTAMP,
+			.queryCount = FgPrepTiming_t::k_uSlots * FgPrepTiming_t::k_uQueriesPerSlot,
+		};
+		if ( g_device.vk.CreateQueryPool( g_device.device(), &info, nullptr, &t.pool ) != VK_SUCCESS )
+			t.pool = VK_NULL_HANDLE;
+		return t.pool != VK_NULL_HANDLE;
+	}
+
+	void FgPrepTimingDrain()
+	{
+		FgPrepTiming_t &t = g_FgPrepTiming;
+		if ( t.pool == VK_NULL_HANDLE )
+			return;
+		const uint64_t ulCompleted = g_device.completedSeqNo();
+		while ( !t.pending.empty() && ulCompleted >= t.pending.front().ulSeqNo )
+		{
+			const FgPrepTiming_t::Pending_t p = t.pending.front();
+			uint64_t ulRes[ 4 ] = {};
+			VkResult res = g_device.vk.GetQueryPoolResults(
+				g_device.device(), t.pool, p.uSlot * 4, 4,
+				sizeof( ulRes ), ulRes, sizeof( uint64_t ),
+				VK_QUERY_RESULT_64_BIT );
+			if ( res == VK_SUCCESS )
+			{
+				const float flLumaMs = float( double( ( ulRes[ 1 ] - ulRes[ 0 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
+				const float flPyrMs  = float( double( ( ulRes[ 2 ] - ulRes[ 1 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
+				const float flFlowMs = p.bRanFlow ? float( double( ( ulRes[ 3 ] - ulRes[ 2 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 ) : -1.0f;
+				FgTelemetryRecordGpuPassMs( flLumaMs, flPyrMs, flFlowMs, -1.0f );
+			}
+			t.pending.pop_front();
+		}
+	}
+
+	std::optional<uint32_t> FgPrepTimingBegin( CVulkanCmdBuffer *pCmdBuffer )
+	{
+		if ( !g_bFrameGenStats && !g_sFrameGenStatsJsonPath )
+			return std::nullopt;
+		if ( !FgPrepTimingInit() )
+			return std::nullopt;
+		FgPrepTiming_t &t = g_FgPrepTiming;
+		FgPrepTimingDrain();
+		if ( t.pending.size() >= FgPrepTiming_t::k_uSlots )
+			return std::nullopt;
+		const uint32_t uSlot = t.uNextSlot;
+		t.uNextSlot = ( t.uNextSlot + 1 ) % FgPrepTiming_t::k_uSlots;
+		g_device.vk.CmdResetQueryPool( pCmdBuffer->rawBuffer(), t.pool, uSlot * 4, 4 );
+		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * 4 );
+		return uSlot;
+	}
+
+	void FgPrepTimingMark( CVulkanCmdBuffer *pCmdBuffer, uint32_t uSlot, uint32_t uIdx )
+	{
+		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_FgPrepTiming.pool, uSlot * 4 + uIdx );
+	}
+
+	// Phase 1 zero-stall async RGBA16F flow readback (active ONLY when --frame-gen-csv or --frame-gen-stats-json is set).
+	struct FgFlowReadback_t
+	{
+		static constexpr uint32_t k_uSlots = 2;
+		struct Slot_t
+		{
+			VkBuffer buf = VK_NULL_HANDLE;
+			VkDeviceMemory mem = VK_NULL_HANDLE;
+			void *mapped = nullptr;
+			VkDeviceSize size = 0;
+			VkDeviceSize metaOffset = 0;
+			uint32_t w = 0, h = 0;
+			uint64_t ulSeqNo = 0;
+			bool bInFlight = false;
+			bool bHostCached = false;
+			bool bHostCoherent = true;
+		};
+		Slot_t slots[ k_uSlots ]{};
+		uint32_t uNext = 0;
+	};
+	FgFlowReadback_t g_FgFlowReadback;
+
+	void FgFlowReadbackDrain()
+	{
+		const uint64_t ulCompleted = g_device.completedSeqNo();
+		for ( uint32_t i = 0; i < FgFlowReadback_t::k_uSlots; i++ )
+		{
+			auto &s = g_FgFlowReadback.slots[ i ];
+			if ( s.bInFlight && ulCompleted >= s.ulSeqNo )
+			{
+				s.bInFlight = false;
+				if ( s.mapped && s.w > 0 && s.h > 0 )
+				{
+					if ( !s.bHostCoherent )
+					{
+						VkMappedMemoryRange rng = {
+							.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+							.memory = s.mem,
+							.offset = 0,
+							.size = VK_WHOLE_SIZE,
+						};
+						g_device.vk.InvalidateMappedMemoryRanges( g_device.device(), 1, &rng );
+					}
+					const uint16_t *pMeta = ( s.metaOffset > 0 )
+						? reinterpret_cast<const uint16_t *>( reinterpret_cast<const uint8_t *>( s.mapped ) + s.metaOffset )
+						: nullptr;
+					FgFlowFrameStats_t st = ComputeFgFlowStatsFromRgba16f(
+						reinterpret_cast<const uint16_t *>( s.mapped ),
+						size_t( s.w ) * size_t( s.h ),
+						0.25f,
+						g_fgParams.occl_safe_occl_thresh,
+						pMeta,
+						s.bHostCached );
+					FgTelemetryRecordFlowStats( st );
+				}
+			}
+		}
+	}
+
+	int FgFlowReadbackEnqueue( CVulkanCmdBuffer *pCmdBuffer, CVulkanTexture *pFlowTex, CVulkanTexture *pMetaTex )
+	{
+		if ( !g_sFrameGenCsvPath && !g_sFrameGenStatsJsonPath )
+			return -1;
+		if ( !pFlowTex )
+			return -1;
+
+		FgFlowReadbackDrain();
+		const uint32_t uIdx = g_FgFlowReadback.uNext;
+		auto &s = g_FgFlowReadback.slots[ uIdx ];
+		if ( s.bInFlight )
+			return -1;
+
+		const VkDeviceSize flowBytes = VkDeviceSize( pFlowTex->width() ) * VkDeviceSize( pFlowTex->height() ) * 8u;
+		const VkDeviceSize metaOff   = ( flowBytes + 15u ) & ~VkDeviceSize( 15u );
+		const VkDeviceSize needBytes = metaOff + 16u;
+		if ( s.buf == VK_NULL_HANDLE || s.size < needBytes )
+		{
+			if ( s.mapped ) { g_device.vk.UnmapMemory( g_device.device(), s.mem ); s.mapped = nullptr; }
+			if ( s.buf != VK_NULL_HANDLE ) { g_device.vk.DestroyBuffer( g_device.device(), s.buf, nullptr ); s.buf = VK_NULL_HANDLE; }
+			if ( s.mem != VK_NULL_HANDLE ) { g_device.vk.FreeMemory( g_device.device(), s.mem, nullptr ); s.mem = VK_NULL_HANDLE; }
+
+			VkBufferCreateInfo bci = {
+				.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				.size = needBytes,
+				.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			};
+			if ( g_device.vk.CreateBuffer( g_device.device(), &bci, nullptr, &s.buf ) != VK_SUCCESS )
+				return -1;
+			VkMemoryRequirements req{};
+			g_device.vk.GetBufferMemoryRequirements( g_device.device(), s.buf, &req );
+			// Phase 1.1 Fix #3: Prefer HOST_CACHED host-visible memory for fast CPU readback!
+			s.bHostCached = false;
+			s.bHostCoherent = true;
+			uint32_t memType = g_device.findMemoryType(
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+				req.memoryTypeBits );
+			if ( memType != ~0u )
+			{
+				s.bHostCached = true;
+				s.bHostCoherent = true;
+			}
+			else
+			{
+				memType = g_device.findMemoryType(
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+					req.memoryTypeBits );
+				if ( memType != ~0u )
+				{
+					s.bHostCached = true;
+					s.bHostCoherent = false;
+				}
+				else
+				{
+					memType = g_device.findMemoryType(
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+						req.memoryTypeBits );
+				}
+			}
+			if ( memType == ~0u )
+				return -1;
+			VkMemoryAllocateInfo mai = {
+				.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+				.allocationSize = req.size,
+				.memoryTypeIndex = memType,
+			};
+			if ( g_device.vk.AllocateMemory( g_device.device(), &mai, nullptr, &s.mem ) != VK_SUCCESS )
+				return -1;
+			g_device.vk.BindBufferMemory( g_device.device(), s.buf, s.mem, 0 );
+			if ( g_device.vk.MapMemory( g_device.device(), s.mem, 0, VK_WHOLE_SIZE, 0, &s.mapped ) != VK_SUCCESS )
+				return -1;
+			s.size = needBytes;
+		}
+
+		VkImageMemoryBarrier barriers[2] = {};
+		uint32_t nBarriers = 1;
+		barriers[0] = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = pFlowTex->vkImage(),
+			.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+		};
+		if ( pMetaTex )
+		{
+			barriers[1] = barriers[0];
+			barriers[1].image = pMetaTex->vkImage();
+			nBarriers = 2;
+		}
+		g_device.vk.CmdPipelineBarrier( pCmdBuffer->rawBuffer(),
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, nBarriers, barriers );
+
+		VkBufferImageCopy region = {
+			.bufferOffset = 0,
+			.bufferRowLength = 0,
+			.bufferImageHeight = 0,
+			.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+			.imageOffset = { 0, 0, 0 },
+			.imageExtent = { pFlowTex->width(), pFlowTex->height(), 1 },
+		};
+		g_device.vk.CmdCopyImageToBuffer( pCmdBuffer->rawBuffer(), pFlowTex->vkImage(), VK_IMAGE_LAYOUT_GENERAL, s.buf, 1, &region );
+
+		s.metaOffset = 0;
+		if ( pMetaTex )
+		{
+			VkBufferImageCopy metaReg = {
+				.bufferOffset = metaOff,
+				.bufferRowLength = 0,
+				.bufferImageHeight = 0,
+				.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+				.imageOffset = { 0, 0, 0 },
+				.imageExtent = { 1, 1, 1 },
+			};
+			g_device.vk.CmdCopyImageToBuffer( pCmdBuffer->rawBuffer(), pMetaTex->vkImage(), VK_IMAGE_LAYOUT_GENERAL, s.buf, 1, &metaReg );
+			s.metaOffset = metaOff;
+		}
+
+		s.w = pFlowTex->width();
+		s.h = pFlowTex->height();
+		g_FgFlowReadback.uNext = ( uIdx + 1u ) % FgFlowReadback_t::k_uSlots;
+		return int( uIdx );
+	}
+
+
 }
 
 ReshadeEffectPipeline *g_pLastReshadeEffect = nullptr;
@@ -4802,12 +5125,14 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				auto dstLuma8  = g_output.frameGenLuma8[ uNextIdx ];
 				auto dstLuma16 = g_output.frameGenLuma16[ uNextIdx ];
 
+				const std::optional<uint32_t> oFgPrepSlot = FgPrepTimingBegin( prepCmd.get() );
 				prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_LUMA ) );
 				prepCmd->bindTarget( dstLuma );
 				prepCmd->bindTexture( 0, dstHistory ); prepCmd->setTextureSrgb( 0, true ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
 				for ( uint32_t i = 1; i < VKR_SAMPLER_SLOTS; i++ ) prepCmd->bindTexture( i, nullptr );
 				prepCmd->uploadConstants<FrameGenLumaPushData_t>( dstLuma->width(), dstLuma->height(), uGameW, uGameH );
 				prepCmd->dispatch( div_roundup( dstLuma->width(), 8 ), div_roundup( dstLuma->height(), 8 ) );
+				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 1 );
 
 				// Pass 1A-Pyr: 1/4 -> 1/8 -> 1/16 RG8 pyramid (28 KB + 7 KB, L1/L2 cache resident!)
 				prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_PYRAMID ) );
@@ -4820,6 +5145,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				prepCmd->bindTexture( 0, dstLuma8 ); prepCmd->setTextureSrgb( 0, false ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
 				prepCmd->uploadConstants<FrameGenLumaPushData_t>( dstLuma16->width(), dstLuma16->height(), dstLuma8->width(), dstLuma8->height() );
 				prepCmd->dispatch( div_roundup( dstLuma16->width(), 8 ), div_roundup( dstLuma16->height(), 8 ) );
+				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 2 );
 
 				g_output.nFrameGenHistoryIdx = uNextIdx;
 				g_output.ulFrameGenHistoryEpoch++;
@@ -4844,6 +5170,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 					prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_FLOW ) );
 					prepCmd->bindTarget( g_output.frameGenFlow[ uDstFlowIdx ] );
+					prepCmd->bindAuxTarget( g_output.frameGenMeta );
 					prepCmd->bindTexture( 0, g_output.frameGenLuma[ uPrevIdx ] ); prepCmd->setTextureSrgb( 0, false ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
 					prepCmd->bindTexture( 1, g_output.frameGenLuma[ uCurrIdx ] ); prepCmd->setTextureSrgb( 1, false ); prepCmd->setSamplerUnnormalized( 1, false ); prepCmd->setSamplerNearest( 1, false );
 					prepCmd->bindTexture( 2, g_output.frameGenFlow[ uPrevFlowIdx ] ); prepCmd->setTextureSrgb( 2, false ); prepCmd->setSamplerUnnormalized( 2, false ); prepCmd->setSamplerNearest( 2, false );
@@ -4854,14 +5181,19 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					for ( uint32_t i = 7; i < VKR_SAMPLER_SLOTS; i++ ) prepCmd->bindTexture( i, nullptr );
 					prepCmd->uploadConstants<FrameGenFlowPushData_t>( uFlowW, uFlowH, uGameW, uGameH, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uFlowDiv, g_output.bFrameGenFlowValid ? 1u : 0u );
 					prepCmd->dispatch( div_roundup( uFlowW, 8 ), div_roundup( uFlowH, 8 ) );
+					prepCmd->bindAuxTarget( nullptr );
 
 					g_output.nFrameGenFlowIdx = uDstFlowIdx;
 					g_output.ulFrameGenFlowEpoch = g_output.ulFrameGenHistoryEpoch;
 					g_output.bFrameGenFlowValid = true;
 				}
 
+				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 3 );
+				int nFlowRbSlot = bNeedsFlow ? FgFlowReadbackEnqueue( prepCmd.get(), g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ].get(), g_output.frameGenMeta.get() ) : -1;
 				// Submit prepCmd immediately (auto-chains on CVulkanDevice's GPU timeline semaphore with zero CPU stall!)
-				(void)g_device.submit( std::move( prepCmd ) );
+				const uint64_t ulPrepSeq = g_device.submit( std::move( prepCmd ) );
+				if ( oFgPrepSlot ) g_FgPrepTiming.pending.push_back( { *oFgPrepSlot, ulPrepSeq, bNeedsFlow } );
+				if ( nFlowRbSlot >= 0 ) { g_FgFlowReadback.slots[ nFlowRbSlot ].ulSeqNo = ulPrepSeq; g_FgFlowReadback.slots[ nFlowRbSlot ].bInFlight = true; }
 
 				// Pass 2 (Warp at GAME resolution -> frameGenInterp), then feed into native FSR/NIS/SGSR + Overlays!
 				if ( bEmitMidpointNow )

@@ -4,6 +4,7 @@
 #extension GL_EXT_scalar_block_layout : require
 
 #include "descriptor_set.h"
+#include "fg_params_block.h"
 
 // Pass 1B (v8 — True 3-Level 1/16 -> 1/8 -> 1/4 Symmetric Pyramid + Linear Luma / texelFetch Census
 // + Windowed 3x3 Symmetric LK Sub-Pixel Refinement + Frame-Wide Global Scene-Cut):
@@ -26,6 +27,7 @@ uniform layers_t {
     float u_flowScale;
     uint  u_flowDiv;
     uint  u_hasPrevFlow;
+    FgParams_t u_p;
 };
 
 shared vec2 s_tileFlow[8][8];
@@ -65,14 +67,14 @@ float fetchLumaLinear0(int frame, vec2 uv)
 float pointCost(vec2 lc0, vec2 lc1)
 {
     uint hamming = bitCount(unpackCensus(lc0.y) ^ unpackCensus(lc1.y));
-    return float(hamming) * 0.125 + abs(lc0.x - lc1.x) * 0.55;
+    return float(hamming) * u_p.census_cost_weight + abs(lc0.x - lc1.x) * u_p.luma_cost_weight;
 }
 
 float symLevelCost(int level, vec2 uv, vec2 dispAtLevel, vec2 invLevel, vec2 temporalPriorLevel)
 {
     vec2 h = dispAtLevel * 0.5 * invLevel;
     float c = pointCost(fetchLevelExact(level, 0, uv - h), fetchLevelExact(level, 1, uv + h));
-    return c + length(dispAtLevel) * 0.0018 + length(dispAtLevel - temporalPriorLevel) * 0.0014;
+    return c + length(dispAtLevel) * u_p.zero_flow_prior + length(dispAtLevel - temporalPriorLevel) * u_p.temporal_flow_prior;
 }
 
 void main()
@@ -100,6 +102,8 @@ void main()
     }
     globalCut *= (1.0 / 9.0);
     bool isSceneCut = (globalCut > u_sceneCutThresh);
+    if (pos.x == 0u && pos.y == 0u)
+        imageStore(dst_chroma, ivec2(0, 0), vec4(isSceneCut ? 1.0 : 0.0, globalCut, u_sceneCutThresh, 0.0));
 
     float scale = clamp(u_flowScale, 0.25, 4.0);
     vec2 temporalL0 = vec2(0.0);
@@ -125,9 +129,9 @@ void main()
         }
         vec2 baseL2 = bestL2;
         float stepL2 = max(1.0, scale);
-        for (int dy = -2; dy <= 2; dy++)
+        for (int dy = -3; dy <= 3; dy++)
         {
-            for (int dx = -2; dx <= 2; dx++)
+            for (int dx = -3; dx <= 3; dx++)
             {
                 if (dx == 0 && dy == 0) continue;
                 vec2 cand = baseL2 + vec2(float(dx), float(dy)) * stepL2;
@@ -196,10 +200,10 @@ void main()
     // Neighbor smoothness regularizer breaks ambiguity on repeating fences/grids/asphalt
     vec2 nAvg = 0.25 * (nFlows[0] + nFlows[1] + nFlows[2] + nFlows[3]);
     vec2 bestProp = dispL0;
-    float bestPropCost = symLevelCost(0, uv, dispL0, invL0, temporalL0) + 0.015 * length(dispL0 - nAvg);
+    float bestPropCost = symLevelCost(0, uv, dispL0, invL0, temporalL0) + u_p.neighbor_smooth_weight * length(dispL0 - nAvg);
     for (int i = 0; i < 4; i++)
     {
-        float c = symLevelCost(0, uv, nFlows[i], invL0, temporalL0) + 0.015 * length(nFlows[i] - nAvg);
+        float c = symLevelCost(0, uv, nFlows[i], invL0, temporalL0) + u_p.neighbor_smooth_weight * length(nFlows[i] - nAvg);
         if (c < bestPropCost) { bestPropCost = c; bestProp = nFlows[i]; }
     }
 
@@ -215,21 +219,21 @@ void main()
                          + (fetchLumaLinear0(1, uv1 + vec2(invL0.x, 0.0)) - fetchLumaLinear0(1, uv1 - vec2(invL0.x, 0.0))));
         float gy = 0.25 * ((fetchLumaLinear0(0, uv0 + vec2(0.0, invL0.y)) - fetchLumaLinear0(0, uv0 - vec2(0.0, invL0.y)))
                          + (fetchLumaLinear0(1, uv1 + vec2(0.0, invL0.y)) - fetchLumaLinear0(1, uv1 - vec2(0.0, invL0.y))));
-        float gradSq = gx * gx + gy * gy + 0.004;
+        float gradSq = gx * gx + gy * gy + u_p.dis_grad_reg;
         float dt = l1 - l0;
-        bestProp += clamp(vec2(-dt * gx, -dt * gy) / gradSq, vec2(-0.45), vec2(0.45));
+        bestProp += clamp(vec2(-dt * gx, -dt * gy) / gradSq, vec2(-u_p.lk_clamp), vec2(u_p.lk_clamp));
     }
 
-    if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < 2.2 * scale)
-        bestProp = mix(bestProp, temporalL0, 0.20);
+    if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < u_p.temporal_gate * scale)
+        bestProp = mix(bestProp, temporalL0, u_p.temporal_blend);
 
     // Physical Flow Divergence + Symmetric Residual Occlusion Mask
     float divFlow = abs((nFlows[1].x - nFlows[0].x) + (nFlows[3].y - nFlows[2].y));
     vec2 hFinal = bestProp * 0.5 * invL0;
     float symErr = pointCost(fetchLevelExact(0, 0, uv - hFinal), fetchLevelExact(0, 1, uv + hFinal));
 
-    float occlusion = clamp(smoothstep(0.14, 0.45, symErr) + 0.55 * smoothstep(1.2, 4.5, divFlow), 0.0, 1.0);
-    float confidence = 1.0 - smoothstep(0.08, 0.40, symErr);
+    float occlusion = clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0);
+    float confidence = 1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr);
 
     vec2 flowFullPx = bestProp * float(u_flowDiv);
     imageStore(dst, ivec2(pos), vec4(flowFullPx.x, flowFullPx.y, confidence, occlusion));

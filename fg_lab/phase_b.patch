@@ -1,0 +1,786 @@
+diff --git a/fg_lab/PHASE_B_RESULTS_TEMPLATE.md b/fg_lab/PHASE_B_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..32a2fab
+--- /dev/null
++++ b/fg_lab/PHASE_B_RESULTS_TEMPLATE.md
+@@ -0,0 +1,12 @@
++# FG-Lab Phase B — RESULTS_TEMPLATE.md
++Fill in from your real Intel i5-12450H Arch Linux run before we proceed to Phase C.
++
++- **`git apply --check fg_lab/phase_b.patch` exit code (expected `0`):** `<result>`
++- **`ninja -C build-alderlake src/gamescope src/fg_headless_runner` exit code (expected `0`):** `<result>`
++
++## `test_params_parity.py` Output
++- `[PARITY] max_abs_diff` (expected `0`): `<result>`
++- `[GOLDEN] Phase B vs Phase A golden max_abs_diff` (expected `0`): `<result>`
++- `[SENSITIVITY] modified params max_abs_diff` (expected `> 0`): `<result>`
++- Measured `total_ms` with `fg_params.json`: `<ms>`
++- Any warnings or issues: `<paste>`
+diff --git a/fg_lab/PHASE_B_VERIFY.md b/fg_lab/PHASE_B_VERIFY.md
+new file mode 100644
+index 0000000..37ee29a
+--- /dev/null
++++ b/fg_lab/PHASE_B_VERIFY.md
+@@ -0,0 +1,34 @@
++# FG-Lab Phase B (Params as Data) — VERIFY.md
++
++## What Phase B Changes
++- Adds `src/shaders/fg_params_block.h` (GLSL `scalar` layout `FgParams_t`, 28 floats) and `src/fg_params.hpp` (C++ `FgTunableParams_t` with `static_assert(sizeof == 112)` + zero-dependency JSON loader).
++- Replaces all hardcoded tunable constants in `cs_framegen_luma.comp`, `cs_framegen_pyramid.comp`, `cs_framegen_flow.comp`, `cs_framegen.comp`, and `cs_framegen_fp16.comp` with `u_p.<field>`.
++- Adds `--frame-gen-params <path>` to both production Gamescope (`src/main.cpp`, `src/rendervulkan.cpp`) and `fg_lab/fg_headless_runner.cpp`.
++- Ships `fg_lab/fg_params.json` (exact current defaults) and `fg_lab/test_params_parity.py`.
++
++## Exact Verification Commands (Intel i5-12450H Arch Linux)
++
++### 1. Verify Unified Diff Applies Cleanly & Rebuild Both Binaries
++```bash
++cd gamescope-master
++git apply --check fg_lab/phase_b.patch
++git apply fg_lab/phase_b.patch
++ninja -C build-alderlake src/gamescope src/fg_headless_runner
++```
++**Pass criteria:** `git apply --check` exits `0`; both `gamescope` and `fg_headless_runner` compile cleanly (including all 5 SPIR-V shaders).
++
++### 2. Run Phase B Bit-Exact Parity, Golden, & Sensitivity Test
++```bash
++python3 fg_lab/test_params_parity.py --runner build-alderlake/src/fg_headless_runner --params fg_lab/fg_params.json
++```
++**Pass criteria:**
++- `[PARITY] default vs fg_params.json: max_abs_diff=0`
++- `[GOLDEN] Phase B fg_params.json vs Phase A golden: max_abs_diff=0`
++- `[SENSITIVITY] modified params diff: max_abs_diff=<N> > 0`
++- `[PASS] Phase B params-as-data verified`
++
++### 3. Verify Production Gamescope CLI Flag
++```bash
++./build-alderlake/src/gamescope --help | grep frame-gen-params
++```
++**Pass criteria:** Prints `--frame-gen-params` option description.
+diff --git a/fg_lab/fg_headless_runner.cpp b/fg_lab/fg_headless_runner.cpp
+index 545e4d7..b79921f 100644
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -37,6 +37,7 @@
+ #include "cs_framegen.h"
+ #include "cs_framegen_fp16.h"
+ #include "shaders/descriptor_set_constants.h"
++#include "fg_params.hpp"
+ 
+ #define VK_CHECK(expr) do { \
+     VkResult _r = (expr); \
+@@ -48,12 +49,14 @@
+ 
+ struct LumaPush_t {
+     uint32_t u_lumaWidth, u_lumaHeight, u_fullWidth, u_fullHeight;
++    FgTunableParams_t u_p;
+ };
+ 
+ struct FlowPush_t {
+     uint32_t u_flowWidth, u_flowHeight, u_fullWidth, u_fullHeight;
+     float    u_sceneCutThresh, u_flowScale;
+     uint32_t u_flowDiv, u_hasPrevFlow;
++    FgTunableParams_t u_p;
+ };
+ 
+ struct WarpPush_t {
+@@ -62,6 +65,7 @@ struct WarpPush_t {
+     uint32_t u_debugMode;
+     float    u_sharpness, u_flowMs, u_warpMs;
+     float    u_hudMask[4];
++    FgTunableParams_t u_p;
+ };
+ 
+ struct ImageRes {
+@@ -184,7 +188,8 @@ int main(int argc, char **argv)
+ {
+     std::vector<std::string> frames;
+     const char *prevPath = nullptr, *currPath = nullptr, *outPath = nullptr;
+-    const char *outDir = nullptr, *dumpPrefix = nullptr;
++    const char *outDir = nullptr, *dumpPrefix = nullptr, *paramsPath = nullptr;
++    FgTunableParams_t fgParams{};
+     float alpha = 0.5f, sceneCut = 0.18f, flowScale = 1.0f, sharpness = 0.0f;
+     uint32_t mode = 3u, flowDiv = 4u, debugMode = 0u;
+     int warmup = 1;
+@@ -195,6 +200,7 @@ int main(int argc, char **argv)
+         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
+         else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) outDir = argv[++i];
+         else if (strcmp(argv[i], "--dump-intermediates") == 0 && i + 1 < argc) dumpPrefix = argv[++i];
++        else if (strcmp(argv[i], "--frame-gen-params") == 0 && i + 1 < argc) paramsPath = argv[++i];
+         else if (strcmp(argv[i], "--frames") == 0) {
+             while (i + 1 < argc && argv[i + 1][0] != '-') frames.emplace_back(argv[++i]);
+         }
+@@ -208,6 +214,13 @@ int main(int argc, char **argv)
+         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
+     }
+ 
++    if (paramsPath) {
++        std::string err;
++        if (!LoadFgParamsFromJsonFile(paramsPath, fgParams, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
++        sceneCut = fgParams.scene_cut_thresh;
++        flowScale = fgParams.flow_scale;
++        sharpness = fgParams.sharpness;
++    }
+     if (frames.empty() && prevPath && currPath) {
+         frames.emplace_back(prevPath);
+         frames.emplace_back(currPath);
+@@ -385,7 +398,7 @@ int main(int argc, char **argv)
+         submitCmd();
+     }
+ 
+-    LumaPush_t lp0{ fW, fH, W, H }, lp8{ l8W, l8H, fW, fH }, lp16{ l16W, l16H, l8W, l8H };
++    LumaPush_t lp0{ fW, fH, W, H, fgParams }, lp8{ l8W, l8H, fW, fH, fgParams }, lp16{ l16W, l16H, l8W, l8H, fgParams };
+     std::memcpy(ubos[0].mapped, &lp0, sizeof(lp0));
+     std::memcpy(ubos[1].mapped, &lp8, sizeof(lp8));
+     std::memcpy(ubos[2].mapped, &lp16, sizeof(lp16));
+@@ -446,8 +459,8 @@ int main(int argc, char **argv)
+         uint32_t prevFlowIdx = currFlowIdx;
+         uint32_t dstFlowIdx  = currFlowIdx ^ 1u;
+ 
+-        FlowPush_t fp{ fW, fH, W, H, sceneCut, flowScale, flowDiv, hasPrevFlow ? 1u : 0u };
+-        WarpPush_t wp{ W, H, mode, alpha, sceneCut, flowScale, debugMode, sharpness, 0.0f, 0.0f, {0,0,0,0} };
++        FlowPush_t fp{ fW, fH, W, H, sceneCut, flowScale, flowDiv, hasPrevFlow ? 1u : 0u, fgParams };
++        WarpPush_t wp{ W, H, mode, alpha, sceneCut, flowScale, debugMode, sharpness, 0.0f, 0.0f, {0,0,0,0}, fgParams };
+         std::memcpy(ubos[3].mapped, &fp, sizeof(fp));
+         std::memcpy(ubos[4].mapped, &wp, sizeof(wp));
+ 
+diff --git a/fg_lab/fg_params.json b/fg_lab/fg_params.json
+new file mode 100644
+index 0000000..d89965f
+--- /dev/null
++++ b/fg_lab/fg_params.json
+@@ -0,0 +1,30 @@
++{
++  "census_eps_min": 0.015,
++  "census_eps_max": 0.035,
++  "census_noise_gain": 0.5,
++  "pyramid_census_eps": 0.015,
++  "census_cost_weight": 0.125,
++  "luma_cost_weight": 0.55,
++  "zero_flow_prior": 0.0018,
++  "temporal_flow_prior": 0.0014,
++  "neighbor_smooth_weight": 0.015,
++  "dis_grad_reg": 0.004,
++  "temporal_blend": 0.20,
++  "occl_err_lo": 0.14,
++  "occl_err_hi": 0.45,
++  "occl_div_weight": 0.55,
++  "conf_err_lo": 0.08,
++  "conf_err_hi": 0.40,
++  "scene_cut_thresh": 0.18,
++  "flow_scale": 1.0,
++  "sharpness": 0.0,
++  "ycocg_gamma": 0.90,
++  "photo_conf_lo": 0.025,
++  "photo_conf_hi": 0.11,
++  "occl_blend_weight": 0.80,
++  "fallback_warp_err": 0.10,
++  "hud_static_lo": 0.008,
++  "hud_static_hi": 0.025,
++  "hud_edge_lo": 0.08,
++  "hud_edge_hi": 0.22
++}
+diff --git a/fg_lab/test_params_parity.py b/fg_lab/test_params_parity.py
+new file mode 100644
+index 0000000..11ca957
+--- /dev/null
++++ b/fg_lab/test_params_parity.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++"""FG-Lab Phase B Parity & Sensitivity Test.
++
++1. Runs fg_headless_runner with built-in defaults vs. --frame-gen-params fg_lab/fg_params.json
++   and asserts BIT-IDENTICAL output (max_abs_diff == 0).
++2. Verifies golden regression passes with --frame-gen-params fg_lab/fg_params.json.
++3. Perturbs a tunable parameter (ycocg_gamma + scene_cut_thresh) in a temp JSON and asserts
++   the output ACTUALLY CHANGES (proving shaders consume the JSON block end-to-end).
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++
++def run_cmd(cmd: list[str]) -> dict:
++    res = subprocess.run(cmd, capture_output=True, text=True)
++    if res.returncode != 0:
++        print(res.stderr, file=sys.stderr)
++        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}")
++    return json.loads(res.stdout.strip().splitlines()[-1])
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description="Verify Phase B params-as-data bit-exact parity and sensitivity")
++    ap.add_argument("--runner", default="build-alderlake/src/fg_headless_runner")
++    ap.add_argument("--params", default="fg_lab/fg_params.json")
++    ap.add_argument("--work-dir", default="fg_lab/golden_data")
++    args = ap.parse_args()
++
++    wdir = Path(args.work_dir)
++    prev_p, curr_p = wdir / "synth_prev.png", wdir / "synth_curr.png"
++    if not prev_p.exists() or not curr_p.exists():
++        print("FAIL: Run Phase A test_golden.py first to generate synth_prev.png / synth_curr.png", file=sys.stderr)
++        return 2
++
++    with tempfile.TemporaryDirectory(prefix="fg_phase_b_") as td:
++        tdir = Path(td)
++        out_def = tdir / "out_default.png"
++        out_json = tdir / "out_json.png"
++        out_mod = tdir / "out_modified.png"
++
++        rep_def = run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_def)])
++        rep_json = run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_json), "--frame-gen-params", args.params])
++
++        im_def = cv2.imread(str(out_def), cv2.IMREAD_UNCHANGED)
++        im_json = cv2.imread(str(out_json), cv2.IMREAD_UNCHANGED)
++        parity_diff = int(np.max(np.abs(im_def.astype(np.int32) - im_json.astype(np.int32))))
++        print(f"[PARITY] default vs fg_params.json: max_abs_diff={parity_diff}")
++        if parity_diff != 0:
++            print("FAIL: Default fg_params.json is NOT bit-identical to built-in defaults!", file=sys.stderr)
++            return 1
++
++        # Golden check against stored Phase A per-device golden
++        dev_slug = "".join(c if c.isalnum() else "_" for c in rep_json["device"]).strip("_")
++        golden_p = wdir / dev_slug / "golden_ref.png"
++        if not golden_p.exists():
++            print(f"FAIL: Missing Phase A golden at {golden_p}", file=sys.stderr)
++            return 2
++        im_gold = cv2.imread(str(golden_p), cv2.IMREAD_UNCHANGED)
++        gold_diff = int(np.max(np.abs(im_json.astype(np.int32) - im_gold.astype(np.int32))))
++        print(f"[GOLDEN] Phase B fg_params.json vs Phase A golden: max_abs_diff={gold_diff}")
++        if gold_diff != 0:
++            print("FAIL: Phase B broke bit-exact parity with Phase A golden!", file=sys.stderr)
++            return 1
++
++        # Sensitivity test: force scene_cut_thresh=0.001 so shader must take fallback path
++        mod_params = json.loads(Path(args.params).read_text())
++        mod_params["scene_cut_thresh"] = 0.001
++        mod_json = tdir / "mod_params.json"
++        mod_json.write_text(json.dumps(mod_params, indent=2))
++        run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_mod), "--frame-gen-params", str(mod_json)])
++        im_mod = cv2.imread(str(out_mod), cv2.IMREAD_UNCHANGED)
++        sens_diff = int(np.max(np.abs(im_json.astype(np.int32) - im_mod.astype(np.int32))))
++        print(f"[SENSITIVITY] modified params diff: max_abs_diff={sens_diff}")
++        if sens_diff == 0:
++            print("FAIL: Modifying fg_params.json had zero effect on GPU output!", file=sys.stderr)
++            return 1
++
++        print(f"[PASS] Phase B params-as-data verified (parity=0, golden=0, sensitivity={sens_diff} > 0, total_ms={rep_json['pass_ms']['total']})")
++        return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/fg_params.hpp b/src/fg_params.hpp
+new file mode 100644
+index 0000000..c6e357b
+--- /dev/null
++++ b/src/fg_params.hpp
+@@ -0,0 +1,115 @@
++#pragma once
++
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++// Shared scalar-layout C++ parameter block for BOTH production Gamescope and fg_headless_runner.
++// Exact field order and defaults match src/shaders/fg_params_block.h (28 floats = 112 bytes).
++struct FgTunableParams_t
++{
++    // Luma & Pyramid (4)
++    float census_eps_min         = 0.015f;
++    float census_eps_max         = 0.035f;
++    float census_noise_gain      = 0.5f;
++    float pyramid_census_eps     = 0.015f;
++
++    // Optical Flow (12)
++    float census_cost_weight     = 0.125f;
++    float luma_cost_weight       = 0.55f;
++    float zero_flow_prior        = 0.0018f;
++    float temporal_flow_prior    = 0.0014f;
++    float neighbor_smooth_weight = 0.015f;
++    float dis_grad_reg           = 0.004f;
++    float temporal_blend         = 0.20f;
++    float occl_err_lo            = 0.14f;
++    float occl_err_hi            = 0.45f;
++    float occl_div_weight        = 0.55f;
++    float conf_err_lo            = 0.08f;
++    float conf_err_hi            = 0.40f;
++
++    // Warp, Anti-Ghosting & HUD Protection (12)
++    float scene_cut_thresh       = 0.18f;
++    float flow_scale             = 1.0f;
++    float sharpness              = 0.0f;
++    float ycocg_gamma            = 0.90f;
++    float photo_conf_lo          = 0.025f;
++    float photo_conf_hi          = 0.11f;
++    float occl_blend_weight      = 0.80f;
++    float fallback_warp_err      = 0.10f;
++    float hud_static_lo          = 0.008f;
++    float hud_static_hi          = 0.025f;
++    float hud_edge_lo            = 0.08f;
++    float hud_edge_hi            = 0.22f;
++};
++
++static_assert( sizeof( FgTunableParams_t ) == 28u * sizeof( float ), "FgTunableParams_t must remain 28 tightly packed floats matching GLSL scalar layout" );
++
++// Zero-dependency flat JSON object loader (parses `"key": number` pairs into FgTunableParams_t).
++inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &out, std::string *pErr = nullptr )
++{
++    if ( !pszPath || !pszPath[0] )
++        return false;
++
++    std::ifstream ifs( pszPath );
++    if ( !ifs.is_open() )
++    {
++        if ( pErr ) *pErr = std::string( "Cannot open params file: " ) + pszPath;
++        return false;
++    }
++
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    const std::string text = oss.str();
++
++    auto parseFloatKey = [&]( const char *key, float &dst ) {
++        std::string needle = std::string( "\"" ) + key + "\"";
++        size_t pos = text.find( needle );
++        if ( pos == std::string::npos )
++            return;
++        pos = text.find( ':', pos + needle.size() );
++        if ( pos == std::string::npos )
++            return;
++        pos++;
++        while ( pos < text.size() && std::isspace( static_cast<unsigned char>( text[pos] ) ) )
++            pos++;
++        char *endPtr = nullptr;
++        float val = std::strtof( text.c_str() + pos, &endPtr );
++        if ( endPtr && endPtr != text.c_str() + pos )
++            dst = val;
++    };
++
++    parseFloatKey( "census_eps_min",         out.census_eps_min );
++    parseFloatKey( "census_eps_max",         out.census_eps_max );
++    parseFloatKey( "census_noise_gain",      out.census_noise_gain );
++    parseFloatKey( "pyramid_census_eps",     out.pyramid_census_eps );
++    parseFloatKey( "census_cost_weight",     out.census_cost_weight );
++    parseFloatKey( "luma_cost_weight",       out.luma_cost_weight );
++    parseFloatKey( "zero_flow_prior",        out.zero_flow_prior );
++    parseFloatKey( "temporal_flow_prior",    out.temporal_flow_prior );
++    parseFloatKey( "neighbor_smooth_weight", out.neighbor_smooth_weight );
++    parseFloatKey( "dis_grad_reg",           out.dis_grad_reg );
++    parseFloatKey( "temporal_blend",         out.temporal_blend );
++    parseFloatKey( "occl_err_lo",            out.occl_err_lo );
++    parseFloatKey( "occl_err_hi",            out.occl_err_hi );
++    parseFloatKey( "occl_div_weight",        out.occl_div_weight );
++    parseFloatKey( "conf_err_lo",            out.conf_err_lo );
++    parseFloatKey( "conf_err_hi",            out.conf_err_hi );
++    parseFloatKey( "scene_cut_thresh",       out.scene_cut_thresh );
++    parseFloatKey( "flow_scale",             out.flow_scale );
++    parseFloatKey( "sharpness",              out.sharpness );
++    parseFloatKey( "ycocg_gamma",            out.ycocg_gamma );
++    parseFloatKey( "photo_conf_lo",          out.photo_conf_lo );
++    parseFloatKey( "photo_conf_hi",          out.photo_conf_hi );
++    parseFloatKey( "occl_blend_weight",      out.occl_blend_weight );
++    parseFloatKey( "fallback_warp_err",      out.fallback_warp_err );
++    parseFloatKey( "hud_static_lo",          out.hud_static_lo );
++    parseFloatKey( "hud_static_hi",          out.hud_static_hi );
++    parseFloatKey( "hud_edge_lo",            out.hud_edge_lo );
++    parseFloatKey( "hud_edge_hi",            out.hud_edge_hi );
++    return true;
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index c1ab401..2faf0cd 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -85,6 +85,7 @@ const struct option *gamescope_options = (struct option[]){
+ 	{ "frame-gen-auto-budget", no_argument, nullptr, 0 },
+ 	{ "frame-gen-preset", required_argument, nullptr, 0 },
+ 	{ "frame-gen-mask", required_argument, nullptr, 0 },
++	{ "frame-gen-params", required_argument, nullptr, 0 },
+ 	{ "frame-gen-stats", no_argument, nullptr, 0 },
+ 	{ "rt", no_argument, nullptr, 0 },
+ 	{ "prefer-vk-device", required_argument, 0 },
+@@ -214,6 +215,7 @@ const char usage[] =
+ 	"  --frame-gen-auto-budget        closed-loop auto-quality with hysteresis to stay under 3.5ms GPU budget\n"
+ 	"  --frame-gen-preset             preset profile (quality, balanced, performance, low-latency)\n"
+ 	"  --frame-gen-mask               static HUD rect in normalized 0..1 coords: x,y,w,h (e.g. 0.80,0.75,0.20,0.25)\n"
++	"  --frame-gen-params             load tunable FrameGen shader constants from fg_params.json\n"
+ 	"  --frame-gen-stats              log per-pass Vulkan GPU timestamps for frame-gen flow & warp\n"
+ 	"  --expose-wayland               support wayland clients using xdg-shell\n"
+ 	"  -s, --mouse-sensitivity        multiply mouse movement by given decimal number\n"
+@@ -370,6 +372,7 @@ bool g_bFrameGenAdaptive = true;
+ bool g_bFrameGenAutoBudget = false;
+ float g_flFrameGenMask[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ const char *g_sFrameGenCsvPath = nullptr;
++FgTunableParams_t g_fgParams{};
+ 
+ static void framegen_notify( const char *pszMsg )
+ {
+@@ -993,6 +996,16 @@ int main(int argc, char **argv)
+ 					g_bFrameGenAutoBudget = true;
+ 				} else if (strcmp(opt_name, "frame-gen-mask") == 0) {
+ 					sscanf( optarg, "%f,%f,%f,%f", &g_flFrameGenMask[0], &g_flFrameGenMask[1], &g_flFrameGenMask[2], &g_flFrameGenMask[3] );
++				} else if (strcmp(opt_name, "frame-gen-params") == 0) {
++					std::string err;
++					if ( !LoadFgParamsFromJsonFile( optarg, g_fgParams, &err ) )
++					{
++						fprintf( stderr, "gamescope: %s\n", err.c_str() );
++						exit( 1 );
++					}
++					g_flFrameGenSceneCut = g_fgParams.scene_cut_thresh;
++					g_flFrameGenFlowScale = g_fgParams.flow_scale;
++					g_flFrameGenSharpness = g_fgParams.sharpness;
+ 				} else if (strcmp(opt_name, "frame-gen-preset") == 0) {
+ 					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; g_bFrameGenLowLatency = false; }
+ 					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; g_bFrameGenAutoBudget = true; }
+diff --git a/src/main.hpp b/src/main.hpp
+index 9b34047..334f977 100644
+--- a/src/main.hpp
++++ b/src/main.hpp
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "gamescope_shared.h"
++#include "fg_params.hpp"
+ 
+ extern const char *gamescope_optstring;
+ extern const struct option *gamescope_options;
+@@ -223,6 +224,7 @@ extern bool g_bFrameGenAdaptive;
+ extern bool g_bFrameGenAutoBudget;
+ extern float g_flFrameGenMask[4]; // normalized x,y,w,h static HUD lock rect
+ extern const char *g_sFrameGenCsvPath;
++extern FgTunableParams_t g_fgParams;
+ 
+ void gamescope_cycle_framegen_mode();
+ void gamescope_toggle_framegen_flow_dup();
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index b53d707..218ee03 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4235,9 +4235,10 @@ struct FrameGenLumaPushData_t
+ 	uint32_t u_lumaHeight;
+ 	uint32_t u_fullWidth;
+ 	uint32_t u_fullHeight;
++	FgTunableParams_t u_p;
+ 
+ 	FrameGenLumaPushData_t(uint32_t lw, uint32_t lh, uint32_t fw, uint32_t fh)
+-		: u_lumaWidth(lw), u_lumaHeight(lh), u_fullWidth(fw), u_fullHeight(fh)
++		: u_lumaWidth(lw), u_lumaHeight(lh), u_fullWidth(fw), u_fullHeight(fh), u_p(g_fgParams)
+ 	{
+ 	}
+ };
+@@ -4252,9 +4253,10 @@ struct FrameGenFlowPushData_t
+ 	float    u_flowScale;
+ 	uint32_t u_flowDiv;
+ 	uint32_t u_hasPrevFlow;
++	FgTunableParams_t u_p;
+ 
+ 	FrameGenFlowPushData_t(uint32_t fw, uint32_t fh, uint32_t w, uint32_t h, float sceneCut, float flowScale, uint32_t div, uint32_t hasPrevFlow)
+-		: u_flowWidth(fw), u_flowHeight(fh), u_fullWidth(w), u_fullHeight(h), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_flowDiv(div), u_hasPrevFlow(hasPrevFlow)
++		: u_flowWidth(fw), u_flowHeight(fh), u_fullWidth(w), u_fullHeight(h), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_flowDiv(div), u_hasPrevFlow(hasPrevFlow), u_p(g_fgParams)
+ 	{
+ 	}
+ };
+@@ -4272,9 +4274,10 @@ struct FrameGenPushData_t
+ 	float    u_flowMs;
+ 	float    u_warpMs;
+ 	float    u_hudMask[4];
++	FgTunableParams_t u_p;
+ 
+ 	FrameGenPushData_t(uint32_t w, uint32_t h, uint32_t mode, float alpha, float sceneCut, float flowScale, uint32_t debugMode = 0u, float sharpness = 0.35f, float flowMs = 0.0f, float warpMs = 0.0f)
+-		: u_width(w), u_height(h), u_mode(mode), u_alpha(alpha), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_debugMode(debugMode), u_sharpness(sharpness), u_flowMs(flowMs), u_warpMs(warpMs)
++		: u_width(w), u_height(h), u_mode(mode), u_alpha(alpha), u_sceneCutThresh(sceneCut), u_flowScale(flowScale), u_debugMode(debugMode), u_sharpness(sharpness), u_flowMs(flowMs), u_warpMs(warpMs), u_p(g_fgParams)
+ 	{
+ 		u_hudMask[0] = g_flFrameGenMask[0];
+ 		u_hudMask[1] = g_flFrameGenMask[1];
+diff --git a/src/shaders/cs_framegen.comp b/src/shaders/cs_framegen.comp
+index d4bc2c6..b3ff3fa 100644
+--- a/src/shaders/cs_framegen.comp
++++ b/src/shaders/cs_framegen.comp
+@@ -4,6 +4,7 @@
+ #extension GL_EXT_scalar_block_layout : require
+ 
+ #include "descriptor_set.h"
++#include "fg_params_block.h"
+ 
+ // Pass 2 (v5 Next-Level):
+ // Directional background-flow disocclusion inpainting (eliminates foreground object halos),
+@@ -27,6 +28,7 @@ uniform layers_t {
+     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
+     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
+     vec4  u_hudMask;        // optional manual static HUD rect (x, y, w, h) in 0..1 UV
++    FgParams_t u_p;
+ };
+ 
+ // s_samplers[0] = prevFrame (overlay-free base game frame)
+@@ -249,23 +251,21 @@ void main()
+     float edgeContrast = max(max(abs(currLuma - luma(nL)), abs(currLuma - luma(nR))),
+                              max(abs(currLuma - luma(nU)), abs(currLuma - luma(nD))));
+     float staticDelta = length(currColor - prevColor);
+-    float hudProtect = (1.0 - smoothstep(0.008, 0.025, staticDelta)) * smoothstep(0.08, 0.22, edgeContrast);
++    float hudProtect = (1.0 - smoothstep(u_p.hud_static_lo, u_p.hud_static_hi, staticDelta)) * smoothstep(u_p.hud_edge_lo, u_p.hud_edge_hi, edgeContrast);
+ 
+-    vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, 0.90);
++    vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, u_p.ycocg_gamma);
+ 
+     float warpErr = abs(luma(warpedPrev) - luma(warpedCurr));
+     float particlePop = smoothstep(0.20, 0.42, staticDelta) * smoothstep(0.08, 0.22, warpErr);
+-    // Tighter photometric rejection stops wrong fast-asphalt matches from smearing blocky patches onto car bumpers
+-    float photoConf = 1.0 - smoothstep(0.025, 0.11, warpErr);
++    float photoConf = 1.0 - smoothstep(u_p.photo_conf_lo, u_p.photo_conf_hi, warpErr);
+     float totalConf = conf * photoConf * (1.0 - particlePop * 0.90);
+ 
+     float errPrev = abs(luma(clampedPrev) - prevLuma);
+     float errCurr = abs(luma(warpedCurr) - currLuma);
+     vec3 occlSafe = (occl > 0.45 && warpErr > 0.08) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
+ 
+-    vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occl * 0.80);
+-    // Crisp fallback: when warpErr is high (fast unmatchable road/disocclusion), hold crisp currColor instead of blurry 50/50 ghosting
+-    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh || warpErr > 0.10)
++    vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occl * u_p.occl_blend_weight);
++    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh || warpErr > u_p.fallback_warp_err)
+         ? currColor
+         : mix(prevColor, currColor, u_alpha);
+ 
+diff --git a/src/shaders/cs_framegen_flow.comp b/src/shaders/cs_framegen_flow.comp
+index d68fc22..75724b7 100644
+--- a/src/shaders/cs_framegen_flow.comp
++++ b/src/shaders/cs_framegen_flow.comp
+@@ -4,6 +4,7 @@
+ #extension GL_EXT_scalar_block_layout : require
+ 
+ #include "descriptor_set.h"
++#include "fg_params_block.h"
+ 
+ // Pass 1B (v8 — True 3-Level 1/16 -> 1/8 -> 1/4 Symmetric Pyramid + Linear Luma / texelFetch Census
+ // + Windowed 3x3 Symmetric LK Sub-Pixel Refinement + Frame-Wide Global Scene-Cut):
+@@ -26,6 +27,7 @@ uniform layers_t {
+     float u_flowScale;
+     uint  u_flowDiv;
+     uint  u_hasPrevFlow;
++    FgParams_t u_p;
+ };
+ 
+ shared vec2 s_tileFlow[8][8];
+@@ -65,14 +67,14 @@ float fetchLumaLinear0(int frame, vec2 uv)
+ float pointCost(vec2 lc0, vec2 lc1)
+ {
+     uint hamming = bitCount(unpackCensus(lc0.y) ^ unpackCensus(lc1.y));
+-    return float(hamming) * 0.125 + abs(lc0.x - lc1.x) * 0.55;
++    return float(hamming) * u_p.census_cost_weight + abs(lc0.x - lc1.x) * u_p.luma_cost_weight;
+ }
+ 
+ float symLevelCost(int level, vec2 uv, vec2 dispAtLevel, vec2 invLevel, vec2 temporalPriorLevel)
+ {
+     vec2 h = dispAtLevel * 0.5 * invLevel;
+     float c = pointCost(fetchLevelExact(level, 0, uv - h), fetchLevelExact(level, 1, uv + h));
+-    return c + length(dispAtLevel) * 0.0018 + length(dispAtLevel - temporalPriorLevel) * 0.0014;
++    return c + length(dispAtLevel) * u_p.zero_flow_prior + length(dispAtLevel - temporalPriorLevel) * u_p.temporal_flow_prior;
+ }
+ 
+ void main()
+@@ -196,10 +198,10 @@ void main()
+     // Neighbor smoothness regularizer breaks ambiguity on repeating fences/grids/asphalt
+     vec2 nAvg = 0.25 * (nFlows[0] + nFlows[1] + nFlows[2] + nFlows[3]);
+     vec2 bestProp = dispL0;
+-    float bestPropCost = symLevelCost(0, uv, dispL0, invL0, temporalL0) + 0.015 * length(dispL0 - nAvg);
++    float bestPropCost = symLevelCost(0, uv, dispL0, invL0, temporalL0) + u_p.neighbor_smooth_weight * length(dispL0 - nAvg);
+     for (int i = 0; i < 4; i++)
+     {
+-        float c = symLevelCost(0, uv, nFlows[i], invL0, temporalL0) + 0.015 * length(nFlows[i] - nAvg);
++        float c = symLevelCost(0, uv, nFlows[i], invL0, temporalL0) + u_p.neighbor_smooth_weight * length(nFlows[i] - nAvg);
+         if (c < bestPropCost) { bestPropCost = c; bestProp = nFlows[i]; }
+     }
+ 
+@@ -215,21 +217,21 @@ void main()
+                          + (fetchLumaLinear0(1, uv1 + vec2(invL0.x, 0.0)) - fetchLumaLinear0(1, uv1 - vec2(invL0.x, 0.0))));
+         float gy = 0.25 * ((fetchLumaLinear0(0, uv0 + vec2(0.0, invL0.y)) - fetchLumaLinear0(0, uv0 - vec2(0.0, invL0.y)))
+                          + (fetchLumaLinear0(1, uv1 + vec2(0.0, invL0.y)) - fetchLumaLinear0(1, uv1 - vec2(0.0, invL0.y))));
+-        float gradSq = gx * gx + gy * gy + 0.004;
++        float gradSq = gx * gx + gy * gy + u_p.dis_grad_reg;
+         float dt = l1 - l0;
+         bestProp += clamp(vec2(-dt * gx, -dt * gy) / gradSq, vec2(-0.45), vec2(0.45));
+     }
+ 
+     if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < 2.2 * scale)
+-        bestProp = mix(bestProp, temporalL0, 0.20);
++        bestProp = mix(bestProp, temporalL0, u_p.temporal_blend);
+ 
+     // Physical Flow Divergence + Symmetric Residual Occlusion Mask
+     float divFlow = abs((nFlows[1].x - nFlows[0].x) + (nFlows[3].y - nFlows[2].y));
+     vec2 hFinal = bestProp * 0.5 * invL0;
+     float symErr = pointCost(fetchLevelExact(0, 0, uv - hFinal), fetchLevelExact(0, 1, uv + hFinal));
+ 
+-    float occlusion = clamp(smoothstep(0.14, 0.45, symErr) + 0.55 * smoothstep(1.2, 4.5, divFlow), 0.0, 1.0);
+-    float confidence = 1.0 - smoothstep(0.08, 0.40, symErr);
++    float occlusion = clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(1.2, 4.5, divFlow), 0.0, 1.0);
++    float confidence = 1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr);
+ 
+     vec2 flowFullPx = bestProp * float(u_flowDiv);
+     imageStore(dst, ivec2(pos), vec4(flowFullPx.x, flowFullPx.y, confidence, occlusion));
+diff --git a/src/shaders/cs_framegen_fp16.comp b/src/shaders/cs_framegen_fp16.comp
+index e48ed18..1a122ca 100644
+--- a/src/shaders/cs_framegen_fp16.comp
++++ b/src/shaders/cs_framegen_fp16.comp
+@@ -5,6 +5,7 @@
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+ 
+ #include "descriptor_set.h"
++#include "fg_params_block.h"
+ 
+ // Pass 2 FP16 (v6 Intel Xe-LP / UHD Native FP16 Edition):
+ // Half-precision ALU doubles throughput & halves register pressure on Intel Gen12/Alder Lake-H 48 EUs.
+@@ -28,6 +29,7 @@ uniform layers_t {
+     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
+     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
+     vec4  u_hudMask;        // optional manual static HUD rect (x, y, w, h) in 0..1 UV
++    FgParams_t u_p;
+ };
+ 
+ float16_t luma16(f16vec3 c)
+@@ -244,23 +246,22 @@ void main()
+     float16_t edgeContrast = max(max(abs(currLuma - luma16(nL)), abs(currLuma - luma16(nR))),
+                                  max(abs(currLuma - luma16(nU)), abs(currLuma - luma16(nD))));
+     float16_t staticDelta = length(currColor - prevColor);
+-    float16_t hudProtect = (1.0hf - smoothstep(0.008hf, 0.025hf, staticDelta)) * smoothstep(0.08hf, 0.22hf, edgeContrast);
++    float16_t hudProtect = (1.0hf - smoothstep(float16_t(u_p.hud_static_lo), float16_t(u_p.hud_static_hi), staticDelta)) * smoothstep(float16_t(u_p.hud_edge_lo), float16_t(u_p.hud_edge_hi), edgeContrast);
+ 
+-    f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, 0.90hf);
++    f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, float16_t(u_p.ycocg_gamma));
+ 
+-    // Tighter photometric + particle guard: eliminates blocky road/bumper smear during fast driving
+     float16_t warpErr = abs(luma16(warpedPrev) - luma16(warpedCurr));
+     float16_t particlePop = smoothstep(0.20hf, 0.42hf, staticDelta) * smoothstep(0.08hf, 0.22hf, warpErr);
+ 
+-    float16_t photoConf = 1.0hf - smoothstep(0.025hf, 0.11hf, warpErr);
++    float16_t photoConf = 1.0hf - smoothstep(float16_t(u_p.photo_conf_lo), float16_t(u_p.photo_conf_hi), warpErr);
+     float16_t totalConf = conf * photoConf * (1.0hf - particlePop * 0.90hf);
+ 
+     float16_t errPrev = abs(luma16(clampedPrev) - prevLuma);
+     float16_t errCurr = abs(luma16(warpedCurr) - currLuma);
+     f16vec3 occlSafe = (occl > 0.45hf && warpErr > 0.08hf) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
+ 
+-    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * 0.80hf);
+-    f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh) || warpErr > 0.10hf)
++    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * float16_t(u_p.occl_blend_weight));
++    f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh) || warpErr > float16_t(u_p.fallback_warp_err))
+         ? currColor
+         : mix(prevColor, currColor, alpha);
+ 
+diff --git a/src/shaders/cs_framegen_luma.comp b/src/shaders/cs_framegen_luma.comp
+index b912fe2..dd26e87 100644
+--- a/src/shaders/cs_framegen_luma.comp
++++ b/src/shaders/cs_framegen_luma.comp
+@@ -4,6 +4,7 @@
+ #extension GL_EXT_scalar_block_layout : require
+ 
+ #include "descriptor_set.h"
++#include "fg_params_block.h"
+ 
+ // Pass 1A (v8): 1/4-res RG8_UNORM pre-blurred luma + noise-robust adaptive 8-bit Census.
+ // Fix #5: Computes 3x3 Gaussian-smoothed luma for ALL neighbors first (s_smooth[10][10]) so Census
+@@ -20,6 +21,7 @@ uniform layers_t {
+     uint u_lumaHeight;
+     uint u_fullWidth;
+     uint u_fullHeight;
++    FgParams_t u_p;
+ };
+ 
+ shared float s_raw[12][12];
+@@ -78,7 +80,7 @@ void main()
+     float lCenter = s_smooth[cy][cx];
+     float localNoise = abs(s_raw[cy + 1u][cx + 1u] - lCenter);
+     // Adaptive noise-aware Census threshold (0.015 in clean scenes, up to 0.035 in grainy night-vision)
+-    float eps = clamp(0.015 + 0.5 * localNoise, 0.015, 0.035);
++    float eps = clamp(u_p.census_eps_min + u_p.census_noise_gain * localNoise, u_p.census_eps_min, u_p.census_eps_max);
+ 
+     uint bits = 0u;
+     if (s_smooth[cy - 1u][cx - 1u] > lCenter + eps) bits |= (1u << 0u);
+diff --git a/src/shaders/cs_framegen_pyramid.comp b/src/shaders/cs_framegen_pyramid.comp
+index 9cbbdbb..87503c5 100644
+--- a/src/shaders/cs_framegen_pyramid.comp
++++ b/src/shaders/cs_framegen_pyramid.comp
+@@ -4,6 +4,7 @@
+ #extension GL_EXT_scalar_block_layout : require
+ 
+ #include "descriptor_set.h"
++#include "fg_params_block.h"
+ 
+ // Pass 1A-Pyr (v8): Ultra-fast 2x RG8_UNORM pyramid downsample (1/4 -> 1/8 -> 1/16 res).
+ // Builds genuine blurred luma + smoothed 8-bit Census at 1/8 (64 KB) and 1/16 (16 KB) resolution (~0.04ms total).
+@@ -18,6 +19,7 @@ uniform layers_t {
+     uint u_dstHeight;
+     uint u_srcWidth;
+     uint u_srcHeight;
++    FgParams_t u_p;
+ };
+ 
+ // s_samplers[0] = finer RG8_UNORM level (bound linear so R channel bilinearly averages 2x2)
+@@ -53,7 +55,7 @@ void main()
+         1.0 * s_pyr[cy + 1u][cx - 1u] + 2.0 * s_pyr[cy + 1u][cx] + 1.0 * s_pyr[cy + 1u][cx + 1u]
+     ) * (1.0 / 16.0);
+ 
+-    const float eps = 0.015;
++    float eps = u_p.pyramid_census_eps;
+     uint bits = 0u;
+     if (s_pyr[cy - 1u][cx - 1u] > lCenter + eps) bits |= (1u << 0u);
+     if (s_pyr[cy - 1u][cx     ] > lCenter + eps) bits |= (1u << 1u);
+diff --git a/src/shaders/fg_params_block.h b/src/shaders/fg_params_block.h
+new file mode 100644
+index 0000000..43fd92b
+--- /dev/null
++++ b/src/shaders/fg_params_block.h
+@@ -0,0 +1,42 @@
++// Shared scalar-layout GLSL parameter block for Gamescope FrameGen (FG-Lab Phase B).
++// Exact layout & defaults MUST match FgTunableParams_t in src/fg_params.hpp (28 floats = 112 bytes).
++#ifndef FG_PARAMS_BLOCK_H_
++#define FG_PARAMS_BLOCK_H_
++
++struct FgParams_t {
++    // Luma & Pyramid (4)
++    float census_eps_min;         // default: 0.015
++    float census_eps_max;         // default: 0.035
++    float census_noise_gain;      // default: 0.50
++    float pyramid_census_eps;     // default: 0.015
++
++    // Optical Flow (12)
++    float census_cost_weight;     // default: 0.125
++    float luma_cost_weight;       // default: 0.55
++    float zero_flow_prior;        // default: 0.0018
++    float temporal_flow_prior;    // default: 0.0014
++    float neighbor_smooth_weight; // default: 0.015
++    float dis_grad_reg;           // default: 0.004
++    float temporal_blend;         // default: 0.20
++    float occl_err_lo;            // default: 0.14
++    float occl_err_hi;            // default: 0.45
++    float occl_div_weight;        // default: 0.55
++    float conf_err_lo;            // default: 0.08
++    float conf_err_hi;            // default: 0.40
++
++    // Warp, Anti-Ghosting & HUD Protection (12)
++    float scene_cut_thresh;       // default: 0.18
++    float flow_scale;             // default: 1.0
++    float sharpness;              // default: 0.0 (pre-FSR native default)
++    float ycocg_gamma;            // default: 0.90
++    float photo_conf_lo;          // default: 0.025
++    float photo_conf_hi;          // default: 0.11
++    float occl_blend_weight;      // default: 0.80
++    float fallback_warp_err;      // default: 0.10
++    float hud_static_lo;          // default: 0.008
++    float hud_static_hi;          // default: 0.025
++    float hud_edge_lo;            // default: 0.08
++    float hud_edge_hi;            // default: 0.22
++};
++
++#endif

@@ -1,0 +1,1295 @@
+diff --git a/fg_lab/QUALITY_STEP1_RESULTS_TEMPLATE.md b/fg_lab/QUALITY_STEP1_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..4161308
+--- /dev/null
++++ b/fg_lab/QUALITY_STEP1_RESULTS_TEMPLATE.md
+@@ -0,0 +1,26 @@
++# Quality Milestone — Step 1 Real Hardware Baseline Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **GPU / Driver:** `<e.g., Intel UHD Graphics (ADL-P GT2) / Mesa ANV ...>`
++- **Patch:** `fg_lab/quality_step1_metrics.patch`
++
++## 1. Patch & Unit Tests
++- `git apply --check fg_lab/quality_step1_metrics.patch`: `<PASS / FAIL>`
++- `python3 fg_lab/test_symptom_metrics.py`: `<PASS / FAIL>`
++- `python3 fg_lab/build_quality_smoke.py`: `<PASS / FAIL>`
++
++## 2. Baseline Symptom Report (`fg_lab/quality_reports/baseline/symptoms_report.md`)
++Paste the generated Markdown report (from `eval_symptoms.py`) verbatim below:
++```markdown
++<paste contents of fg_lab/quality_reports/baseline/symptoms_report.md>
++```
++
++## 3. Notes / Real Game Clips (Optional)
++If you also ran `eval_symptoms.py` on a real 60 fps game capture manifest, paste its table or note which symptom stood out most visually:
++```text
++<optional notes>
++```
++
++## 4. Ready for Step 2?
++- [ ] Baseline `symptoms_report.json` saved for Step 2 `--compare` A/B scoring
++- [ ] Proceed to Step 2a (Adaptive sharpness behind a flag)
+diff --git a/fg_lab/QUALITY_STEP1_VERIFY.md b/fg_lab/QUALITY_STEP1_VERIFY.md
+new file mode 100644
+index 0000000..97ed097
+--- /dev/null
++++ b/fg_lab/QUALITY_STEP1_VERIFY.md
+@@ -0,0 +1,43 @@
++# Quality Milestone — Step 1 (Symptom Metrics) Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/quality_step1_metrics.patch` on top of `phase_b_prefixes.patch`. No C++ rebuild is required for Step 1 (uses the existing `fg_headless_runner`).
++
++## 1. Apply patch & run CPU unit tests
++```bash
++git apply --check fg_lab/quality_step1_metrics.patch
++git apply fg_lab/quality_step1_metrics.patch
++python3 fg_lab/test_symptom_metrics.py
++```
++**Pass criteria:**
++- `git apply --check` exits `0` with no errors.
++- `test_symptom_metrics.py` prints `[ALL PASS] Step 1 symptom metrics unit suite complete.` (all 7 tests pass: sharpness ratio, grain match, ghost energy, halo error, temporal pulsing, HUD stability + latency model, and smoke pipeline).
++
++## 2. Build the 4-tag lossless 60 fps smoke dataset
++```bash
++python3 fg_lab/build_quality_smoke.py --out-dir fg_lab/quality_smoke
++```
++**Pass criteria:**
++- Creates `fg_lab/quality_smoke/manifest.json` with 4 lossless 9-frame 60 fps clips covering `night-vision`, `fast-pan`, `HUD`, and `particles`.
++
++## 3. Measure baseline FrameGen symptoms on Intel Xe-LP (with duplicate & blend baselines)
++```bash
++python3 fg_lab/eval_symptoms.py \
++  --manifest fg_lab/quality_smoke/manifest.json \
++  --runner build-alderlake/src/fg_headless_runner \
++  --params fg_lab/fg_params.json \
++  --methods framegen,duplicate,blend \
++  --out-dir fg_lab/quality_reports/baseline \
++  --label baseline
++```
++**Pass criteria:**
++- Exits `0` and writes:
++  - `fg_lab/quality_reports/baseline/symptoms_report.json`
++  - `fg_lab/quality_reports/baseline/symptoms_report.csv`
++  - `fg_lab/quality_reports/baseline/symptoms_report.md`
++- `symptoms_report.md` contains non-NaN numbers for `night-vision`, `fast-pan`, `HUD`, `particles`, and `OVERALL` (with `HUD MAE` / `HUD p95` populated on the `HUD` tag and `GPU ms` measured from Vulkan timestamps).
++
++## 4. Optional: Inspect the generated Markdown table
++```bash
++cat fg_lab/quality_reports/baseline/symptoms_report.md
++```
++Copy the `framegen` table into `fg_lab/QUALITY_STEP1_RESULTS_TEMPLATE.md` so we have the exact real-hardware baseline before implementing Step 2 flags (`a`–`f`).
+diff --git a/fg_lab/build_quality_smoke.py b/fg_lab/build_quality_smoke.py
+new file mode 100644
+index 0000000..7f8ce72
+--- /dev/null
++++ b/fg_lab/build_quality_smoke.py
+@@ -0,0 +1,228 @@
++#!/usr/bin/env python3
++"""Build a deterministic lossless 60 fps smoke dataset for Quality Milestone Step 1.
++
++Generates 4 clips covering the required scenario tags:
++  - night-vision : dark low-luma green-tinted scene with sensor grain + moving silhouette
++  - fast-pan     : high-speed horizontal camera pan with foreground occluder pole
++  - HUD          : crisp static HUD (minimap, speedometer, text) over moving scene
++  - particles    : bright transient sparks/smoke over textured background motion
++
++Each clip has 9 frames at 60 fps (frame_0000.png .. frame_0008.png):
++  - Even frames (0, 2, 4, 6, 8) -> 30 fps real input frames fed to fg_headless_runner
++  - Odd frames  (1, 3, 5, 7)    -> 60 fps ground-truth midpoints for reference evaluation
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++
++def _make_night_vision(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    rng = np.random.default_rng(101)
++    frames = []
++    for fi in range(n_frames):
++        pan = fi * 5.0
++        xs = (x - pan) % w
++        base = 22.0 + 14.0 * np.sin(xs * 0.04) + 10.0 * np.cos(y * 0.03)
++        img = np.zeros((h, w, 3), dtype=np.float32)
++        img[:, :, 0] = base * 0.35  # B
++        img[:, :, 1] = base * 1.45  # G (night-vision phosphor tint)
++        img[:, :, 2] = base * 0.30  # R
++        # Moving dark silhouette
++        cx = int(140 + fi * 18)
++        cv2.rectangle(img, (cx, 110), (cx + 64, 290), (6.0, 20.0, 6.0), -1)
++        # Independent per-frame sensor grain (sigma ~ 7.5)
++        img += rng.normal(0.0, 7.5, size=(h, w, 3)).astype(np.float32)
++        out = np.clip(img, 0, 255).astype(np.uint8)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), out)
++        frames.append(p.name)
++    return {
++        "clip_id": "smoke_night_vision",
++        "game": "synthetic_smoke",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["night-vision"],
++        "hud_rects": [],
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def _make_fast_pan(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    rng = np.random.default_rng(202)
++    frames = []
++    for fi in range(n_frames):
++        # Fast 16 px/frame (32 px per 30 fps step) horizontal background pan
++        pan = fi * 16.0
++        xs = (x - pan) % w
++        img = np.zeros((h, w, 3), dtype=np.float32)
++        img[:, :, 0] = 60.0 + 45.0 * np.sin(xs * 0.08) + 20.0 * np.cos(y * 0.05)
++        img[:, :, 1] = 85.0 + 40.0 * np.cos(xs * 0.05 + y * 0.04)
++        img[:, :, 2] = 110.0 + 35.0 * np.sin((xs + y) * 0.06)
++        # High-contrast vertical stripes on background
++        stripe = ((xs // 40) % 2) * 35.0
++        img += stripe[:, :, None]
++        img += rng.normal(0.0, 2.5, size=(h, w, 3)).astype(np.float32)
++        out = np.clip(img, 0, 255).astype(np.uint8)
++        # Foreground pole moving at different parallax (creates strong disocclusion halos)
++        px = int(200 + fi * 22) % (w - 60)
++        cv2.rectangle(out, (px, 30), (px + 44, h - 30), (25, 30, 210), -1)
++        cv2.rectangle(out, (px + 12, 30), (px + 32, h - 30), (235, 240, 250), -1)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), out)
++        frames.append(p.name)
++    return {
++        "clip_id": "smoke_fast_pan",
++        "game": "synthetic_smoke",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["fast-pan"],
++        "hud_rects": [],
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def _make_hud_scene(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    rng = np.random.default_rng(303)
++    frames = []
++    # Normalized [x, y, w, h] rects for top-left telemetry + bottom-right speedo
++    hud_rects = [
++        [0.02, 0.03, 0.24, 0.14],
++        [0.74, 0.72, 0.23, 0.24],
++    ]
++    for fi in range(n_frames):
++        pan = fi * 10.0
++        xs = (x - pan) % w
++        img = np.zeros((h, w, 3), dtype=np.float32)
++        img[:, :, 0] = 55.0 + 35.0 * np.sin(xs * 0.06) + 25.0 * np.cos(y * 0.04)
++        img[:, :, 1] = 75.0 + 35.0 * np.cos(xs * 0.04 + y * 0.05)
++        img[:, :, 2] = 90.0 + 30.0 * np.sin((xs - y) * 0.05)
++        img += rng.normal(0.0, 3.0, size=(h, w, 3)).astype(np.float32)
++        out = np.clip(img, 0, 255).astype(np.uint8)
++
++        # Moving vehicle passing behind HUD corners
++        cx = int(80 + fi * 20)
++        cv2.rectangle(out, (cx, 150), (cx + 120, 270), (220, 180, 40), -1)
++
++        # Crisp static HUD elements
++        x0, y0 = int(0.02 * w), int(0.03 * h)
++        x1, y1 = int(0.26 * w), int(0.17 * h)
++        cv2.rectangle(out, (x0, y0), (x1, y1), (18, 18, 22), -1)
++        cv2.rectangle(out, (x0, y0), (x1, y1), (220, 220, 230), 2)
++        cv2.putText(out, "FPS 60", (x0 + 10, y0 + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245, 245, 245), 2)
++
++        sx0, sy0 = int(0.74 * w), int(0.72 * h)
++        sx1, sy1 = int(0.97 * w), int(0.96 * h)
++        cv2.rectangle(out, (sx0, sy0), (sx1, sy1), (16, 20, 26), -1)
++        cv2.circle(out, ((sx0 + sx1) // 2, (sy0 + sy1) // 2), 34, (40, 200, 255), 3)
++        cv2.putText(out, "128", (sx0 + 44, sy0 + 52), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
++
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), out)
++        frames.append(p.name)
++    return {
++        "clip_id": "smoke_hud",
++        "game": "synthetic_smoke",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["HUD"],
++        "hud_rects": hud_rects,
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def _make_particles_scene(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    rng = np.random.default_rng(404)
++    # 45 deterministic sparks with velocities
++    sparks_x = rng.uniform(80, w - 80, size=45)
++    sparks_y = rng.uniform(60, h - 60, size=45)
++    sparks_vx = rng.uniform(-14.0, 14.0, size=45)
++    sparks_vy = rng.uniform(-10.0, 6.0, size=45)
++    frames = []
++    for fi in range(n_frames):
++        pan = fi * 6.0
++        xs = (x - pan) % w
++        img = np.zeros((h, w, 3), dtype=np.float32)
++        img[:, :, 0] = 35.0 + 25.0 * np.sin(xs * 0.05) + 15.0 * np.cos(y * 0.05)
++        img[:, :, 1] = 42.0 + 25.0 * np.cos(xs * 0.04 + y * 0.03)
++        img[:, :, 2] = 58.0 + 25.0 * np.sin((xs + y) * 0.04)
++        img += rng.normal(0.0, 3.5, size=(h, w, 3)).astype(np.float32)
++        out = np.clip(img, 0, 255).astype(np.uint8)
++        for si in range(len(sparks_x)):
++            px = int((sparks_x[si] + fi * sparks_vx[si]) % w)
++            py = int((sparks_y[si] + fi * sparks_vy[si]) % h)
++            # Flickering bright fire/spark particles
++            bright = 210 if ((si + fi) % 3 != 0) else 255
++            cv2.circle(out, (px, py), 4 + (si % 3), (40, bright - 40, bright), -1)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), out)
++        frames.append(p.name)
++    return {
++        "clip_id": "smoke_particles",
++        "game": "synthetic_smoke",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["particles"],
++        "hud_rects": [],
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def build_smoke_dataset(out_dir: Path, w: int = 640, h: int = 360, n_frames: int = 9) -> Path:
++    if n_frames < 5 or n_frames % 2 == 0:
++        raise ValueError("n_frames must be an odd integer >= 5 (even=real 30fps, odd=60fps GT)")
++    out_dir.mkdir(parents=True, exist_ok=True)
++    clips = [
++        _make_night_vision(out_dir / "smoke_night_vision", w, h, n_frames),
++        _make_fast_pan(out_dir / "smoke_fast_pan", w, h, n_frames),
++        _make_hud_scene(out_dir / "smoke_hud", w, h, n_frames),
++        _make_particles_scene(out_dir / "smoke_particles", w, h, n_frames),
++    ]
++    manifest = {
++        "dataset": "fg_lab_quality_smoke",
++        "fps_source": 60.0,
++        "fps_input": 30.0,
++        "width": w,
++        "height": h,
++        "clips": clips,
++    }
++    mpath = out_dir / "manifest.json"
++    mpath.write_text(json.dumps(manifest, indent=2) + "\n")
++    return mpath
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description="Build synthetic lossless 60 fps smoke dataset for Step 1 symptom metrics")
++    ap.add_argument("--out-dir", default="fg_lab/quality_smoke")
++    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--height", type=int, default=360)
++    ap.add_argument("--frames", type=int, default=9, help="Odd number >= 5 (even=real 30fps, odd=60fps GT)")
++    args = ap.parse_args()
++    mpath = build_smoke_dataset(Path(args.out_dir), args.width, args.height, args.frames)
++    print(f"[OK] Built quality smoke dataset manifest: {mpath}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/fg_lab/eval_symptoms.py b/fg_lab/eval_symptoms.py
+new file mode 100644
+index 0000000..3a77f86
+--- /dev/null
++++ b/fg_lab/eval_symptoms.py
+@@ -0,0 +1,317 @@
++#!/usr/bin/env python3
++"""FG-Lab Quality Milestone (Step 1): Symptom Evaluation Harness & Per-Tag Report Generator.
++
++Runs fg_headless_runner in sequence mode over every clip in a manifest.json (with optional
++--params and pass-through --runner-args for Step 2 A/B flag comparisons), computes all Step 1
++symptom metrics, and emits:
++  - symptoms_report.json
++  - symptoms_report.csv
++  - symptoms_report.md (per-tag and overall table, zero hand-typed numbers)
++
++Supports --compare <baseline_report.json> to emit A/B deltas and regression flags.
++"""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import math
++import shlex
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++from typing import Any
++
++import cv2
++import numpy as np
++
++from symptom_metrics import evaluate_sequence_symptoms
++
++
++SUMMARY_COLS = [
++    "sharpness_ratio",
++    "grain_ratio",
++    "ghost_energy",
++    "halo_error",
++    "pulse_sharpness_rel",
++    "pulse_noise_rel",
++    "pulse_brightness_luma",
++    "nyquist_sharpness_power",
++    "hud_mae",
++    "hud_jitter_p95",
++    "psnr_db",
++    "ssim",
++    "gpu_total_ms_measured",
++    "added_latency_low_lat_ms_estimate",
++]
++
++
++def _fmt(val: Any, nd: int = 3) -> str:
++    if val is None or (isinstance(val, float) and math.isnan(val)):
++        return "n/a"
++    return f"{float(val):.{nd}f}"
++
++
++def _mean_dict(rows: list[dict[str, Any]], keys: list[str]) -> dict[str, float]:
++    out: dict[str, float] = {}
++    for k in keys:
++        vals = [
++            float(r[k])
++            for r in rows
++            if k in r and r[k] is not None and not math.isnan(float(r[k]))
++        ]
++        out[k] = float(np.mean(vals)) if vals else float("nan")
++    return out
++
++
++def _run_method_on_clip(
++    method: str,
++    runner: str,
++    real_paths: list[Path],
++    real_imgs: list[np.ndarray],
++    params_path: str | None,
++    runner_args: list[str],
++    work_dir: Path,
++) -> tuple[list[np.ndarray], list[np.ndarray | None], float, str]:
++    n_pairs = len(real_paths) - 1
++    if method == "duplicate":
++        return [real_imgs[i + 1].copy() for i in range(n_pairs)], [None] * n_pairs, 0.0, "CPU-baseline"
++    if method == "blend":
++        gens = [
++            np.clip(
++                0.5 * real_imgs[i].astype(np.float32) + 0.5 * real_imgs[i + 1].astype(np.float32),
++                0,
++                255,
++            ).astype(np.uint8)
++            for i in range(n_pairs)
++        ]
++        return gens, [None] * n_pairs, 0.0, "CPU-baseline"
++
++    out_dir = work_dir / "out"
++    out_dir.mkdir(parents=True, exist_ok=True)
++    dump_prefix = work_dir / "dump"
++    cmd = [
++        runner,
++        "--frames",
++        *[str(p) for p in real_paths],
++        "--out-dir",
++        str(out_dir),
++        "--dump-intermediates",
++        str(dump_prefix),
++        "--warmup",
++        "1",
++    ]
++    if params_path:
++        cmd += ["--frame-gen-params", params_path]
++    cmd += runner_args
++
++    res = subprocess.run(cmd, capture_output=True, text=True)
++    if res.returncode != 0:
++        raise RuntimeError(f"Runner failed ({res.returncode}): {' '.join(cmd)}\n{res.stderr}")
++
++    gens: list[np.ndarray] = []
++    occls: list[np.ndarray | None] = []
++    gpu_ms_list: list[float] = []
++    device_name = "unknown"
++
++    for idx in range(n_pairs):
++        gp = out_dir / f"out_{idx:04d}.png"
++        jp = out_dir / f"out_{idx:04d}.json"
++        np_p = work_dir / f"dump_{idx:04d}_flow_conf_occl.npy"
++        if not np_p.exists() and n_pairs == 1:
++            np_p = work_dir / "dump_flow_conf_occl.npy"
++        im = cv2.imread(str(gp), cv2.IMREAD_UNCHANGED)
++        if im is None:
++            raise RuntimeError(f"Missing runner output PNG: {gp}")
++        gens.append(im[:, :, :3])
++        occls.append(np.load(str(np_p)) if np_p.exists() else None)
++        if jp.exists():
++            meta = json.loads(jp.read_text())
++            device_name = meta.get("device", device_name)
++            gpu_ms_list.append(float(meta.get("pass_ms", {}).get("total", 0.0)))
++
++    gpu_avg = float(np.mean(gpu_ms_list)) if gpu_ms_list else 0.0
++    return gens, occls, gpu_avg, device_name
++
++
++def evaluate_manifest(
++    manifest_path: Path,
++    runner: str,
++    methods: list[str],
++    params_path: str | None,
++    runner_args: list[str],
++    label: str,
++) -> dict[str, Any]:
++    manifest = json.loads(manifest_path.read_text())
++    base_dir = manifest_path.parent
++    report: dict[str, Any] = {
++        "label": label,
++        "manifest": str(manifest_path),
++        "params": params_path,
++        "runner_args": runner_args,
++        "methods": {},
++    }
++
++    with tempfile.TemporaryDirectory(prefix="fg_sym_") as td:
++        troot = Path(td)
++        for method in methods:
++            clip_rows: list[dict[str, Any]] = []
++            tag_buckets: dict[str, list[dict[str, Any]]] = {}
++            device_name = "unknown"
++
++            for clip in manifest["clips"]:
++                cid = clip["clip_id"]
++                fdir = base_dir / clip["frames_dir"]
++                all_paths = [fdir / fn for fn in clip["frames"]]
++                # Even indices = 30 fps real frames; odd indices = 60 fps ground-truth midpoints
++                real_paths = all_paths[0::2]
++                gt_paths = all_paths[1::2]
++                if len(gt_paths) != len(real_paths) - 1:
++                    gt_paths = []
++
++                real_imgs = [cv2.imread(str(p), cv2.IMREAD_COLOR) for p in real_paths]
++                gt_imgs = [cv2.imread(str(p), cv2.IMREAD_COLOR) for p in gt_paths] if gt_paths else None
++                if any(im is None for im in real_imgs):
++                    raise RuntimeError(f"Failed to read input frames for clip {cid}")
++
++                gens, occls, gpu_ms, dev = _run_method_on_clip(
++                    method,
++                    runner,
++                    real_paths,
++                    real_imgs,
++                    params_path,
++                    runner_args,
++                    troot / f"{method}_{cid}",
++                )
++                device_name = dev
++
++                res = evaluate_sequence_symptoms(
++                    real_frames=real_imgs,
++                    gen_frames=gens,
++                    gt_frames=gt_imgs,
++                    flow_occl_arrays=occls,
++                    hud_rects=clip.get("hud_rects", []),
++                    base_fps=float(clip.get("base_fps", 30.0)),
++                    gpu_total_ms=gpu_ms,
++                )
++                row = {
++                    "clip_id": cid,
++                    "tags": clip.get("tags", []),
++                    "device": dev,
++                    **res["summary"],
++                }
++                clip_rows.append(row)
++                for tag in clip.get("tags", ["untagged"]):
++                    tag_buckets.setdefault(tag, []).append(row)
++
++            per_tag = {tag: _mean_dict(rows, SUMMARY_COLS) for tag, rows in sorted(tag_buckets.items())}
++            overall = _mean_dict(clip_rows, SUMMARY_COLS)
++            report["methods"][method] = {
++                "device": device_name,
++                "overall": overall,
++                "per_tag": per_tag,
++                "clips": clip_rows,
++            }
++
++    return report
++
++
++def write_outputs(report: dict[str, Any], out_dir: Path, compare_path: Path | None = None) -> None:
++    out_dir.mkdir(parents=True, exist_ok=True)
++    json_path = out_dir / "symptoms_report.json"
++    csv_path = out_dir / "symptoms_report.csv"
++    md_path = out_dir / "symptoms_report.md"
++
++    json_path.write_text(json.dumps(report, indent=2) + "\n")
++
++    with csv_path.open("w", newline="") as f:
++        writer = csv.writer(f)
++        writer.writerow(["method", "scope", "tag_or_clip", *SUMMARY_COLS])
++        for method, mdata in report["methods"].items():
++            for tag, vals in mdata["per_tag"].items():
++                writer.writerow([method, "tag", tag, *[vals.get(c, "") for c in SUMMARY_COLS]])
++            writer.writerow([method, "overall", "ALL", *[mdata["overall"].get(c, "") for c in SUMMARY_COLS]])
++
++    lines: list[str] = [
++        f"# FG-Lab Quality Symptom Report (`{report['label']}`)",
++        "",
++        f"- **Manifest:** `{report['manifest']}`",
++        f"- **Params:** `{report['params'] or 'built-in defaults'}`",
++        f"- **Runner args:** `{' '.join(report['runner_args']) or '(none)'}`",
++        "- **Latency note:** `Est. Lat (ms)` is an analytical 30->60 hold-back **ESTIMATE** (`0.5 * T_real + measured_gpu_ms`).",
++        "",
++    ]
++
++    for method, mdata in report["methods"].items():
++        lines.append(f"## Method: `{method}` (Device: `{mdata['device']}`)")
++        lines.append("")
++        lines.append(
++            "| Tag | Sharp Ratio | Grain Ratio | Ghost Err | Halo Err | Pulse Sharp | Pulse Noise | Pulse Luma | HUD MAE | HUD p95 | PSNR (dB) | GPU ms | Est. Lat (ms) |"
++        )
++        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
++        for tag, v in list(mdata["per_tag"].items()) + [("OVERALL", mdata["overall"])]:
++            lines.append(
++                f"| {tag} | {_fmt(v['sharpness_ratio'])} | {_fmt(v['grain_ratio'])} | {_fmt(v['ghost_energy'], 2)} | "
++                f"{_fmt(v['halo_error'], 2)} | {_fmt(v['pulse_sharpness_rel'])} | {_fmt(v['pulse_noise_rel'])} | "
++                f"{_fmt(v['pulse_brightness_luma'], 2)} | {_fmt(v['hud_mae'], 2)} | {_fmt(v['hud_jitter_p95'], 2)} | "
++                f"{_fmt(v['psnr_db'], 2)} | {_fmt(v['gpu_total_ms_measured'], 3)} | {_fmt(v['added_latency_low_lat_ms_estimate'], 2)} |"
++            )
++        lines.append("")
++
++    if compare_path and compare_path.exists():
++        base = json.loads(compare_path.read_text())
++        if "framegen" in base.get("methods", {}) and "framegen" in report.get("methods", {}):
++            bm = base["methods"]["framegen"]["per_tag"]
++            cm = report["methods"]["framegen"]["per_tag"]
++            lines.append(f"## A/B Delta vs `{base.get('label', compare_path.name)}` (`framegen`)")
++            lines.append("")
++            lines.append("| Tag | dSharpErr | dGrainErr | dGhost | dHalo | dPulseSharp | dHudMAE | dPSNR (dB) | dGPU (ms) |")
++            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
++            for tag in sorted(set(bm.keys()) & set(cm.keys())):
++                bv, cv_ = bm[tag], cm[tag]
++                # Distance from ideal 1.0 (negative delta = improvement)
++                d_sh = abs(cv_["sharpness_ratio"] - 1.0) - abs(bv["sharpness_ratio"] - 1.0)
++                d_gr = abs(cv_["grain_ratio"] - 1.0) - abs(bv["grain_ratio"] - 1.0)
++                d_gh = cv_["ghost_energy"] - bv["ghost_energy"]
++                d_ha = cv_["halo_error"] - bv["halo_error"]
++                d_ps = cv_["pulse_sharpness_rel"] - bv["pulse_sharpness_rel"]
++                d_hd = (
++                    float("nan")
++                    if (math.isnan(cv_["hud_mae"]) or math.isnan(bv["hud_mae"]))
++                    else cv_["hud_mae"] - bv["hud_mae"]
++                )
++                d_pn = cv_["psnr_db"] - bv["psnr_db"]
++                d_ms = cv_["gpu_total_ms_measured"] - bv["gpu_total_ms_measured"]
++                lines.append(
++                    f"| {tag} | {d_sh:+.3f} | {d_gr:+.3f} | {d_gh:+.2f} | {d_ha:+.2f} | {d_ps:+.3f} | "
++                    f"{_fmt(d_hd, 2)} | {d_pn:+.2f} | {d_ms:+.3f} |"
++                )
++            lines.append("")
++
++    md_path.write_text("\n".join(lines) + "\n")
++    print(f"[OK] Wrote {json_path}, {csv_path}, and {md_path}")
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description="FG-Lab Quality Milestone Step 1 symptom evaluation harness")
++    ap.add_argument("--manifest", default="fg_lab/quality_smoke/manifest.json")
++    ap.add_argument("--runner", default="build-alderlake/src/fg_headless_runner")
++    ap.add_argument("--params", default=None, help="Optional fg_params.json path")
++    ap.add_argument("--runner-args", default="", help="Extra flags passed verbatim to fg_headless_runner (for Step 2 A/B)")
++    ap.add_argument("--methods", default="framegen,duplicate,blend", help="Comma-separated: framegen,duplicate,blend")
++    ap.add_argument("--out-dir", default="fg_lab/quality_reports/baseline")
++    ap.add_argument("--label", default="baseline")
++    ap.add_argument("--compare", default=None, help="Optional baseline symptoms_report.json for A/B delta table")
++    args = ap.parse_args()
++
++    methods = [m.strip() for m in args.methods.split(",") if m.strip()]
++    extra = shlex.split(args.runner_args) if args.runner_args else []
++    rep = evaluate_manifest(Path(args.manifest), args.runner, methods, args.params, extra, args.label)
++    write_outputs(rep, Path(args.out_dir), Path(args.compare) if args.compare else None)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/fg_lab/symptom_metrics.py b/fg_lab/symptom_metrics.py
+new file mode 100644
+index 0000000..1982f10
+--- /dev/null
++++ b/fg_lab/symptom_metrics.py
+@@ -0,0 +1,445 @@
++#!/usr/bin/env python3
++"""FG-Lab Quality Milestone (Step 1): Perceptual Symptom Metrics for 30->60 Frame Generation.
++
++Measures the concrete perceptual failure modes of 30->60 Hz optical-flow frame generation:
++  1. Sharpness ratio       : Laplacian variance of generated frame vs neighboring real frames.
++  2. Grain / noise match   : Flat-region Immerkaer (1996) noise sigma ratio (gen vs real).
++  3. Ghost energy          : Trail error behind moving edges.
++  4. Halo error            : Edge-band error around occlusion boundaries (GPU occl .npy or DIS fwd/bwd fallback).
++  5. Temporal pulsing      : 30 Hz Nyquist alternation in sharpness, noise, and brightness across [R0, G0, R1, G1, ...].
++  6. HUD stability         : MAE and 95th-percentile pixel jitter inside static HUD rectangles.
++  7. Latency estimate      : Analytical 30->60 hold-back model + measured GPU compute ms (explicitly labeled ESTIMATE).
++"""
++
++from __future__ import annotations
++
++import math
++from typing import Any, Sequence
++
++import cv2
++import numpy as np
++
++
++_IMMERKAER_KERNEL = np.array(
++    [[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]], dtype=np.float32
++)
++
++
++def to_rgb_f32(img: np.ndarray) -> np.ndarray:
++    """Convert BGR/BGRA uint8 or float image to RGB float32 in [0, 255]."""
++    if img.ndim == 2:
++        rgb = np.stack([img, img, img], axis=-1)
++    elif img.shape[2] >= 3:
++        rgb = img[:, :, :3][:, :, ::-1]  # BGR(A) -> RGB
++    else:
++        raise ValueError(f"Unsupported image shape: {img.shape}")
++    return rgb.astype(np.float32)
++
++
++def rgb_to_luma(rgb_f32: np.ndarray) -> np.ndarray:
++    """Rec.709 luma in [0, 255]."""
++    return (
++        0.2126 * rgb_f32[:, :, 0]
++        + 0.7152 * rgb_f32[:, :, 1]
++        + 0.0722 * rgb_f32[:, :, 2]
++    ).astype(np.float32)
++
++
++def psnr_db(pred_bgr: np.ndarray, gt_bgr: np.ndarray) -> float:
++    a = to_rgb_f32(pred_bgr)
++    b = to_rgb_f32(gt_bgr)
++    mse = float(np.mean((a - b) ** 2))
++    if mse <= 1e-12:
++        return 99.0
++    return float(10.0 * math.log10((255.0 * 255.0) / mse))
++
++
++def ssim_luma(pred_bgr: np.ndarray, gt_bgr: np.ndarray) -> float:
++    y1 = rgb_to_luma(to_rgb_f32(pred_bgr))
++    y2 = rgb_to_luma(to_rgb_f32(gt_bgr))
++    c1 = (0.01 * 255.0) ** 2
++    c2 = (0.03 * 255.0) ** 2
++    mu1 = cv2.GaussianBlur(y1, (11, 11), 1.5)
++    mu2 = cv2.GaussianBlur(y2, (11, 11), 1.5)
++    s1_sq = cv2.GaussianBlur(y1 * y1, (11, 11), 1.5) - mu1 * mu1
++    s2_sq = cv2.GaussianBlur(y2 * y2, (11, 11), 1.5) - mu2 * mu2
++    s12 = cv2.GaussianBlur(y1 * y2, (11, 11), 1.5) - mu1 * mu2
++    num = (2.0 * mu1 * mu2 + c1) * (2.0 * s12 + c2)
++    den = (mu1 * mu1 + mu2 * mu2 + c1) * (s1_sq + s2_sq + c2)
++    return float(np.mean(num / np.maximum(den, 1e-12)))
++
++
++def laplacian_variance(bgr: np.ndarray) -> float:
++    """Sharpness metric: variance of 3x3 Laplacian on Rec.709 luma."""
++    y = rgb_to_luma(to_rgb_f32(bgr))
++    lap = cv2.Laplacian(y, cv2.CV_32F, ksize=3)
++    return float(np.var(lap))
++
++
++def sharpness_ratio(
++    prev_bgr: np.ndarray,
++    curr_bgr: np.ndarray,
++    gen_bgr: np.ndarray,
++    gt_bgr: np.ndarray | None = None,
++) -> dict[str, float]:
++    """Ratio of generated Laplacian variance to neighboring real frames (1.0 = exact match)."""
++    s_prev = laplacian_variance(prev_bgr)
++    s_curr = laplacian_variance(curr_bgr)
++    s_gen = laplacian_variance(gen_bgr)
++    s_real = 0.5 * (s_prev + s_curr)
++    ratio = s_gen / max(s_real, 1e-6)
++    out = {
++        "sharpness_real": s_real,
++        "sharpness_gen": s_gen,
++        "sharpness_ratio": float(ratio),
++    }
++    if gt_bgr is not None:
++        s_gt = laplacian_variance(gt_bgr)
++        out["sharpness_gt"] = s_gt
++        out["sharpness_ratio_vs_gt"] = float(s_gen / max(s_gt, 1e-6))
++    return out
++
++
++def estimate_noise_sigma(bgr: np.ndarray) -> float:
++    """Immerkaer (1996) noise std-dev estimator in [0, 255] restricted to low-gradient regions."""
++    y = rgb_to_luma(to_rgb_f32(bgr))
++    gx = cv2.Sobel(y, cv2.CV_32F, 1, 0, ksize=3)
++    gy = cv2.Sobel(y, cv2.CV_32F, 0, 1, ksize=3)
++    grad = np.hypot(gx, gy)
++    # Exclude top 50% gradient pixels so structural edges do not bias grain estimate
++    thresh = float(np.percentile(grad, 50.0))
++    flat_mask = grad <= max(thresh, 1e-3)
++    resp = np.abs(cv2.filter2D(y, cv2.CV_32F, _IMMERKAER_KERNEL))
++    # Remove 1px border to avoid reflection artifacts
++    flat_inner = flat_mask[1:-1, 1:-1]
++    resp_inner = resp[1:-1, 1:-1]
++    vals = resp_inner[flat_inner] if np.any(flat_inner) else resp_inner
++    sigma = math.sqrt(math.pi / 2.0) * (1.0 / 6.0) * float(np.mean(vals))
++    return float(sigma)
++
++
++def grain_match(
++    prev_bgr: np.ndarray, curr_bgr: np.ndarray, gen_bgr: np.ndarray
++) -> dict[str, float]:
++    """Compare grain/noise level of generated frame against neighboring real frames (1.0 = exact match)."""
++    n_prev = estimate_noise_sigma(prev_bgr)
++    n_curr = estimate_noise_sigma(curr_bgr)
++    n_gen = estimate_noise_sigma(gen_bgr)
++    n_real = 0.5 * (n_prev + n_curr)
++    return {
++        "noise_sigma_real": n_real,
++        "noise_sigma_gen": n_gen,
++        "grain_ratio": float(n_gen / max(n_real, 1e-4)),
++        "grain_abs_diff": float(abs(n_gen - n_real)),
++    }
++
++
++def _moving_edge_band(prev_y: np.ndarray, curr_y: np.ndarray) -> np.ndarray:
++    """Binary mask of the trail band around moving edges."""
++    temp_diff = np.abs(curr_y - prev_y)
++    moving = temp_diff > 15.0  # ~0.06 in [0, 1]
++
++    def edge_mag(y: np.ndarray) -> np.ndarray:
++        gx = cv2.Sobel(y, cv2.CV_32F, 1, 0, ksize=3)
++        gy = cv2.Sobel(y, cv2.CV_32F, 0, 1, ksize=3)
++        return np.hypot(gx, gy)
++
++    edges = np.maximum(edge_mag(prev_y), edge_mag(curr_y))
++    edge_thresh = max(35.0, float(np.percentile(edges, 80.0)))
++    strong_edges = (edges >= edge_thresh).astype(np.uint8)
++    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
++    edge_band = cv2.dilate(strong_edges, kernel) > 0
++    return moving & edge_band
++
++
++def ghost_energy(
++    prev_bgr: np.ndarray,
++    curr_bgr: np.ndarray,
++    gen_bgr: np.ndarray,
++    gt_bgr: np.ndarray | None = None,
++) -> dict[str, float]:
++    """Trail error behind moving edges (in [0, 255] MAE units; lower is better)."""
++    prev_rgb = to_rgb_f32(prev_bgr)
++    curr_rgb = to_rgb_f32(curr_bgr)
++    gen_rgb = to_rgb_f32(gen_bgr)
++    band = _moving_edge_band(rgb_to_luma(prev_rgb), rgb_to_luma(curr_rgb))
++    band_frac = float(np.mean(band))
++
++    if not np.any(band):
++        return {"ghost_energy": 0.0, "ghost_band_frac": 0.0}
++
++    if gt_bgr is not None:
++        gt_rgb = to_rgb_f32(gt_bgr)
++        err = np.mean(np.abs(gen_rgb - gt_rgb), axis=-1)
++        return {
++            "ghost_energy": float(np.mean(err[band])),
++            "ghost_band_frac": band_frac,
++        }
++
++    # Reference-free fallback: detect unphysical mid-blend ghosting where gen sits strictly between
++    # prev and curr across a moving edge instead of committing to either foreground or background.
++    lo = np.minimum(prev_rgb, curr_rgb)
++    hi = np.maximum(prev_rgb, curr_rgb)
++    span = np.maximum(hi - lo, 1e-3)
++    pos = np.clip((gen_rgb - lo) / span, 0.0, 1.0)
++    # 0 at endpoints (sharp foreground/background), peaks at 0.5 (double-exposure blend ghost)
++    mid_ghost = (1.0 - 2.0 * np.abs(pos - 0.5)) * span
++    ghost_map = np.mean(mid_ghost, axis=-1)
++    return {
++        "ghost_energy": float(np.mean(ghost_map[band])),
++        "ghost_band_frac": band_frac,
++    }
++
++
++def _occlusion_band_from_dis(prev_y: np.ndarray, curr_y: np.ndarray) -> np.ndarray:
++    """Compute occlusion boundary band via forward-backward OpenCV DIS optical flow."""
++    p8 = np.clip(prev_y, 0, 255).astype(np.uint8)
++    c8 = np.clip(curr_y, 0, 255).astype(np.uint8)
++    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
++    fwd = dis.calc(p8, c8, None)
++    bwd = dis.calc(c8, p8, None)
++
++    h, w = prev_y.shape
++    grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
++    wx = np.clip(grid_x + fwd[:, :, 0], 0.0, w - 1.0)
++    wy = np.clip(grid_y + fwd[:, :, 1], 0.0, h - 1.0)
++    bwd_warped = cv2.remap(bwd, wx, wy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
++    fb_err = np.hypot(fwd[:, :, 0] + bwd_warped[:, :, 0], fwd[:, :, 1] + bwd_warped[:, :, 1])
++    occl = (fb_err > 1.5).astype(np.uint8)
++    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
++    k_ero = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
++    band = (cv2.dilate(occl, k_dil) > 0) & ~(cv2.erode(occl, k_ero) > 0)
++    return band | (occl > 0)
++
++
++def halo_error(
++    prev_bgr: np.ndarray,
++    curr_bgr: np.ndarray,
++    gen_bgr: np.ndarray,
++    gt_bgr: np.ndarray | None = None,
++    flow_conf_occl: np.ndarray | None = None,
++) -> dict[str, float]:
++    """Edge-band error around occlusion boundaries (in [0, 255] MAE units; lower is better)."""
++    prev_rgb = to_rgb_f32(prev_bgr)
++    curr_rgb = to_rgb_f32(curr_bgr)
++    gen_rgb = to_rgb_f32(gen_bgr)
++    h, w = gen_rgb.shape[:2]
++
++    if flow_conf_occl is not None and flow_conf_occl.ndim == 3 and flow_conf_occl.shape[2] >= 4:
++        occl_small = flow_conf_occl[:, :, 3].astype(np.float32)
++        occl_full = cv2.resize(occl_small, (w, h), interpolation=cv2.INTER_LINEAR)
++        occl_mask = (occl_full > 0.25).astype(np.uint8)
++        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
++        band = cv2.dilate(occl_mask, k_dil) > 0
++        source = "gpu_occl"
++    else:
++        band = _occlusion_band_from_dis(rgb_to_luma(prev_rgb), rgb_to_luma(curr_rgb))
++        source = "dis_fb"
++
++    band_frac = float(np.mean(band))
++    if not np.any(band):
++        return {"halo_error": 0.0, "halo_band_frac": 0.0, "halo_mask_source": source}
++
++    if gt_bgr is not None:
++        gt_rgb = to_rgb_f32(gt_bgr)
++        err = np.mean(np.abs(gen_rgb - gt_rgb), axis=-1)
++        return {
++            "halo_error": float(np.mean(err[band])),
++            "halo_band_frac": band_frac,
++            "halo_mask_source": source,
++        }
++
++    # Reference-free fallback: overshoot outside local 3x3 [min, max] envelope of prev & curr
++    k3 = np.ones((3, 3), dtype=np.uint8)
++    lo = np.minimum(cv2.erode(prev_rgb, k3), cv2.erode(curr_rgb, k3))
++    hi = np.maximum(cv2.dilate(prev_rgb, k3), cv2.dilate(curr_rgb, k3))
++    overshoot = np.maximum(0.0, lo - gen_rgb) + np.maximum(0.0, gen_rgb - hi)
++    return {
++        "halo_error": float(np.mean(np.mean(overshoot, axis=-1)[band])),
++        "halo_band_frac": band_frac,
++        "halo_mask_source": source,
++    }
++
++
++def _nyquist_power_ratio(series: Sequence[float]) -> float:
++    """Fraction of AC signal energy concentrated at the 30 Hz alternating Nyquist frequency (-1)^k."""
++    arr = np.asarray(series, dtype=np.float64)
++    if arr.size < 3:
++        return 0.0
++    ac = arr - np.mean(arr)
++    total_energy = float(np.sum(ac * ac))
++    if total_energy <= 1e-12:
++        return 0.0
++    alt = np.where((np.arange(arr.size) % 2) == 0, 1.0, -1.0)
++    alt = alt - np.mean(alt)
++    alt_norm = float(np.sum(alt * alt))
++    if alt_norm <= 1e-12:
++        return 0.0
++    proj = float(np.dot(ac, alt)) ** 2 / alt_norm
++    return float(np.clip(proj / total_energy, 0.0, 1.0))
++
++
++def temporal_pulsing(
++    real_frames: Sequence[np.ndarray], gen_frames: Sequence[np.ndarray]
++) -> dict[str, float]:
++    """Measure 30 Hz alternation in sharpness, noise, and brightness across [R0, G0, R1, G1, ..., Rn]."""
++    if len(real_frames) != len(gen_frames) + 1 or len(gen_frames) == 0:
++        raise ValueError(
++            f"Expected len(real_frames) == len(gen_frames) + 1 (got {len(real_frames)} real, {len(gen_frames)} gen)"
++        )
++
++    r_sharp = [laplacian_variance(f) for f in real_frames]
++    g_sharp = [laplacian_variance(f) for f in gen_frames]
++    r_noise = [estimate_noise_sigma(f) for f in real_frames]
++    g_noise = [estimate_noise_sigma(f) for f in gen_frames]
++    r_luma = [float(np.mean(rgb_to_luma(to_rgb_f32(f)))) for f in real_frames]
++    g_luma = [float(np.mean(rgb_to_luma(to_rgb_f32(f)))) for f in gen_frames]
++
++    # Interleaved 60 Hz display stream: R0, G0, R1, G1, ..., Rn
++    def interleave(rs: list[float], gs: list[float]) -> list[float]:
++        seq: list[float] = []
++        for i, g in enumerate(gs):
++            seq.append(rs[i])
++            seq.append(g)
++        seq.append(rs[-1])
++        return seq
++
++    sharp_seq = interleave(r_sharp, g_sharp)
++    noise_seq = interleave(r_noise, g_noise)
++    luma_seq = interleave(r_luma, g_luma)
++
++    pulse_sharp = float(
++        np.mean(
++            [
++                abs(g_sharp[i] - 0.5 * (r_sharp[i] + r_sharp[i + 1]))
++                / max(0.5 * (r_sharp[i] + r_sharp[i + 1]), 1e-6)
++                for i in range(len(gen_frames))
++            ]
++        )
++    )
++    pulse_noise = float(
++        np.mean(
++            [
++                abs(g_noise[i] - 0.5 * (r_noise[i] + r_noise[i + 1]))
++                / max(0.5 * (r_noise[i] + r_noise[i + 1]), 1e-4)
++                for i in range(len(gen_frames))
++            ]
++        )
++    )
++    pulse_bright = float(
++        np.mean(
++            [
++                abs(g_luma[i] - 0.5 * (r_luma[i] + r_luma[i + 1]))
++                for i in range(len(gen_frames))
++            ]
++        )
++    )
++
++    return {
++        "pulse_sharpness_rel": pulse_sharp,
++        "pulse_noise_rel": pulse_noise,
++        "pulse_brightness_luma": pulse_bright,
++        "nyquist_sharpness_power": _nyquist_power_ratio(sharp_seq),
++        "nyquist_noise_power": _nyquist_power_ratio(noise_seq),
++        "nyquist_brightness_power": _nyquist_power_ratio(luma_seq),
++    }
++
++
++def hud_stability(
++    curr_bgr: np.ndarray,
++    gen_bgr: np.ndarray,
++    hud_rects: Sequence[Sequence[float]],
++    gt_bgr: np.ndarray | None = None,
++) -> dict[str, float]:
++    """Evaluate static HUD MAE and 95th-percentile pixel jitter inside normalized [x,y,w,h] rects."""
++    if not hud_rects:
++        return {"hud_mae": float("nan"), "hud_jitter_p95": float("nan")}
++
++    ref_rgb = to_rgb_f32(gt_bgr if gt_bgr is not None else curr_bgr)
++    gen_rgb = to_rgb_f32(gen_bgr)
++    h, w = gen_rgb.shape[:2]
++
++    diffs = []
++    for rect in hud_rects:
++        rx, ry, rw, rh = [float(v) for v in rect]
++        if rx <= 1.0 and ry <= 1.0 and rw <= 1.0 and rh <= 1.0:
++            x0, y0 = int(round(rx * w)), int(round(ry * h))
++            x1, y1 = int(round((rx + rw) * w)), int(round((ry + rh) * h))
++        else:
++            x0, y0, x1, y1 = int(round(rx)), int(round(ry)), int(round(rx + rw)), int(round(ry + rh))
++        x0, y0 = max(0, x0), max(0, y0)
++        x1, y1 = min(w, x1), min(h, y1)
++        if x1 > x0 and y1 > y0:
++            d = np.mean(np.abs(gen_rgb[y0:y1, x0:x1] - ref_rgb[y0:y1, x0:x1]), axis=-1)
++            diffs.append(d.reshape(-1))
++
++    if not diffs:
++        return {"hud_mae": float("nan"), "hud_jitter_p95": float("nan")}
++
++    all_d = np.concatenate(diffs)
++    return {
++        "hud_mae": float(np.mean(all_d)),
++        "hud_jitter_p95": float(np.percentile(all_d, 95.0)),
++    }
++
++
++def latency_estimate_ms(base_fps: float, gpu_total_ms: float) -> dict[str, Any]:
++    """Analytical 30->60 added latency model (clearly tagged ESTIMATE; gpu_total_ms is measured)."""
++    frame_period_ms = 1000.0 / max(base_fps, 1.0)
++    return {
++        "base_fps": float(base_fps),
++        "gpu_total_ms_measured": float(gpu_total_ms),
++        "added_latency_low_lat_ms_estimate": float(0.5 * frame_period_ms + gpu_total_ms),
++        "added_latency_buffered_ms_estimate": float(1.0 * frame_period_ms + gpu_total_ms),
++        "latency_note": "ESTIMATE (analytical hold-back model + measured GPU compute ms)",
++    }
++
++
++def evaluate_sequence_symptoms(
++    real_frames: Sequence[np.ndarray],
++    gen_frames: Sequence[np.ndarray],
++    gt_frames: Sequence[np.ndarray] | None = None,
++    flow_occl_arrays: Sequence[np.ndarray | None] | None = None,
++    hud_rects: Sequence[Sequence[float]] = (),
++    base_fps: float = 30.0,
++    gpu_total_ms: float = 0.0,
++) -> dict[str, Any]:
++    """Compute all Step 1 symptom metrics for a single sequence."""
++    n = len(gen_frames)
++    if len(real_frames) != n + 1:
++        raise ValueError(f"Expected {n + 1} real frames for {n} generated frames, got {len(real_frames)}")
++
++    per_frame: list[dict[str, Any]] = []
++    for i in range(n):
++        gt = gt_frames[i] if (gt_frames is not None and i < len(gt_frames)) else None
++        fco = flow_occl_arrays[i] if (flow_occl_arrays is not None and i < len(flow_occl_arrays)) else None
++        row: dict[str, Any] = {"pair_idx": i}
++        row.update(sharpness_ratio(real_frames[i], real_frames[i + 1], gen_frames[i], gt))
++        row.update(grain_match(real_frames[i], real_frames[i + 1], gen_frames[i]))
++        row.update(ghost_energy(real_frames[i], real_frames[i + 1], gen_frames[i], gt))
++        row.update(halo_error(real_frames[i], real_frames[i + 1], gen_frames[i], gt, fco))
++        row.update(hud_stability(real_frames[i + 1], gen_frames[i], hud_rects, gt))
++        if gt is not None:
++            row["psnr_db"] = psnr_db(gen_frames[i], gt)
++            row["ssim"] = ssim_luma(gen_frames[i], gt)
++        per_frame.append(row)
++
++    def mean_key(k: str) -> float:
++        vals = [float(r[k]) for r in per_frame if k in r and not math.isnan(float(r[k]))]
++        return float(np.mean(vals)) if vals else float("nan")
++
++    summary: dict[str, Any] = {
++        "num_pairs": n,
++        "sharpness_ratio": mean_key("sharpness_ratio"),
++        "grain_ratio": mean_key("grain_ratio"),
++        "grain_abs_diff": mean_key("grain_abs_diff"),
++        "ghost_energy": mean_key("ghost_energy"),
++        "halo_error": mean_key("halo_error"),
++        "hud_mae": mean_key("hud_mae"),
++        "hud_jitter_p95": mean_key("hud_jitter_p95"),
++        "psnr_db": mean_key("psnr_db"),
++        "ssim": mean_key("ssim"),
++    }
++    summary.update(temporal_pulsing(real_frames, gen_frames))
++    summary.update(latency_estimate_ms(base_fps, gpu_total_ms))
++    return {"summary": summary, "per_frame": per_frame}
+diff --git a/fg_lab/test_symptom_metrics.py b/fg_lab/test_symptom_metrics.py
+new file mode 100644
+index 0000000..59e7bbf
+--- /dev/null
++++ b/fg_lab/test_symptom_metrics.py
+@@ -0,0 +1,200 @@
++#!/usr/bin/env python3
++"""Unit tests for FG-Lab Quality Milestone Step 1 (symptom_metrics.py + smoke pipeline).
++
++Verifies every symptom metric against analytically known synthetic signals on CPU:
++  1. Sharpness ratio (blur vs identity)
++  2. Grain/noise match (denoised vs matching Gaussian grain)
++  3. Ghost energy (50/50 blend trail vs clean midpoint GT, both GT-backed & ref-free)
++  4. Halo error (occlusion ring overshoot vs clean GT, both GPU occl .npy & DIS fallback)
++  5. Temporal pulsing (30 Hz sharp/blur & bright/dark alternation -> Nyquist power > 0.8)
++  6. HUD stability (locked HUD == 0 vs shifted HUD > 10)
++  7. Latency estimate formula (analytical 30->60 model + GPU ms)
++  8. End-to-end smoke dataset builder + eval_symptoms.py CPU baselines (duplicate, blend)
++"""
++
++from __future__ import annotations
++
++import json
++import math
++import tempfile
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++from build_quality_smoke import build_smoke_dataset
++from eval_symptoms import evaluate_manifest, write_outputs
++from symptom_metrics import (
++    estimate_noise_sigma,
++    ghost_energy,
++    grain_match,
++    halo_error,
++    hud_stability,
++    latency_estimate_ms,
++    sharpness_ratio,
++    temporal_pulsing,
++)
++
++
++def _base_textured(w: int = 256, h: int = 160, shift: int = 0) -> np.ndarray:
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    tx = 2.0 * np.pi * (x - shift) / w
++    ty = 2.0 * np.pi * y / h
++    img = np.zeros((h, w, 3), dtype=np.float32)
++    img[:, :, 0] = 90 + 50 * np.sin(18.0 * tx) * np.cos(12.0 * ty)
++    img[:, :, 1] = 100 + 55 * np.cos(16.0 * tx + 10.0 * ty)
++    img[:, :, 2] = 110 + 45 * np.sin(20.0 * tx - 14.0 * ty)
++    return np.clip(img, 0, 255).astype(np.uint8)
++
++
++def test_sharpness_ratio() -> None:
++    a = _base_textured(shift=0)
++    b = _base_textured(shift=4)
++    blur = cv2.GaussianBlur(b, (7, 7), 1.8)
++    r_same = sharpness_ratio(a, b, b)
++    r_blur = sharpness_ratio(a, b, blur)
++    assert abs(r_same["sharpness_ratio"] - 1.0) < 0.05, r_same
++    assert r_blur["sharpness_ratio"] < 0.50, r_blur
++    print(f"[PASS] sharpness_ratio: identical={r_same['sharpness_ratio']:.3f}, blurred={r_blur['sharpness_ratio']:.3f}")
++
++
++def test_grain_match() -> None:
++    rng = np.random.default_rng(7)
++    base = np.full((160, 256, 3), 120.0, dtype=np.float32)
++    # Add a single vertical edge so flat-region masking is exercised
++    base[:, 128:, :] = 160.0
++    p = np.clip(base + rng.normal(0.0, 8.0, base.shape), 0, 255).astype(np.uint8)
++    c = np.clip(base + rng.normal(0.0, 8.0, base.shape), 0, 255).astype(np.uint8)
++    g_match = np.clip(base + rng.normal(0.0, 8.0, base.shape), 0, 255).astype(np.uint8)
++    g_clean = base.astype(np.uint8)
++
++    sig = estimate_noise_sigma(p)
++    exp_sig = 8.0 * math.sqrt(0.2126**2 + 0.7152**2 + 0.0722**2)  # ~5.997 in Rec.709 luma
++    assert abs(sig - exp_sig) < 0.6, f"Expected luma sigma ~ {exp_sig:.2f}, got {sig:.2f}"
++    gm_ok = grain_match(p, c, g_match)
++    gm_lo = grain_match(p, c, g_clean)
++    assert 0.85 < gm_ok["grain_ratio"] < 1.15, gm_ok
++    assert gm_lo["grain_ratio"] < 0.20, gm_lo
++    print(f"[PASS] grain_match: sigma={sig:.2f}, match_ratio={gm_ok['grain_ratio']:.3f}, clean_ratio={gm_lo['grain_ratio']:.3f}")
++
++
++def test_ghost_energy() -> None:
++    def make_box(cx: int) -> np.ndarray:
++        im = np.full((160, 256, 3), 40, dtype=np.uint8)
++        cv2.rectangle(im, (cx, 40), (cx + 48, 120), (235, 235, 235), -1)
++        return im
++
++    prev = make_box(60)
++    gt = make_box(76)
++    curr = make_box(92)
++    blend_ghost = ((prev.astype(np.float32) + curr.astype(np.float32)) * 0.5).astype(np.uint8)
++
++    g_clean = ghost_energy(prev, curr, gt, gt)
++    g_bad = ghost_energy(prev, curr, blend_ghost, gt)
++    g_noref = ghost_energy(prev, curr, blend_ghost, None)
++    assert g_clean["ghost_energy"] < 1e-4, g_clean
++    assert g_bad["ghost_energy"] > 30.0, g_bad
++    assert g_noref["ghost_energy"] > 30.0, g_noref
++    print(f"[PASS] ghost_energy: clean={g_clean['ghost_energy']:.2f}, ghost_gt={g_bad['ghost_energy']:.2f}, ghost_noref={g_noref['ghost_energy']:.2f}")
++
++
++def test_halo_error() -> None:
++    def make_scene(px: int) -> np.ndarray:
++        im = _base_textured(shift=0)
++        cv2.rectangle(im, (px, 20), (px + 40, 140), (30, 30, 230), -1)
++        return im
++
++    prev = make_scene(80)
++    gt = make_scene(96)
++    curr = make_scene(112)
++    haloed = gt.copy()
++    # Paint bright magenta halo along disocclusion edge
++    cv2.rectangle(haloed, (78, 20), (96, 140), (255, 0, 255), -1)
++
++    occl_arr = np.zeros((40, 64, 4), dtype=np.float16)
++    occl_arr[5:35, 19:25, 3] = np.float16(0.95)
++
++    h_clean_gpu = halo_error(prev, curr, gt, gt, occl_arr)
++    h_bad_gpu = halo_error(prev, curr, haloed, gt, occl_arr)
++    h_bad_dis = halo_error(prev, curr, haloed, gt, None)
++    assert h_clean_gpu["halo_error"] < 1e-4 and h_clean_gpu["halo_mask_source"] == "gpu_occl"
++    assert h_bad_gpu["halo_error"] > 40.0, h_bad_gpu
++    assert h_bad_dis["halo_error"] > 15.0 and h_bad_dis["halo_mask_source"] == "dis_fb", h_bad_dis
++    print(f"[PASS] halo_error: clean={h_clean_gpu['halo_error']:.2f}, gpu_mask={h_bad_gpu['halo_error']:.2f}, dis_mask={h_bad_dis['halo_error']:.2f}")
++
++
++def test_temporal_pulsing() -> None:
++    rng = np.random.default_rng(19)
++    real = [
++        np.clip(_base_textured(shift=i * 2).astype(np.float32) + rng.normal(0, 5.0, (160, 256, 3)), 0, 255).astype(np.uint8)
++        for i in range(5)
++    ]
++    # Steady sequence (copy of real) vs 30 Hz pulsing sequence (blurred, denoised, and +14 luma brighter)
++    gen_steady = [r.copy() for r in real[:-1]]
++    gen_pulse = [
++        np.clip(cv2.GaussianBlur(r, (7, 7), 1.8).astype(np.float32) + 14.0, 0, 255).astype(np.uint8)
++        for r in real[:-1]
++    ]
++    p_steady = temporal_pulsing(real, gen_steady)
++    p_bad = temporal_pulsing(real, gen_pulse)
++    assert p_steady["pulse_sharpness_rel"] < 0.05, p_steady
++    assert p_bad["pulse_sharpness_rel"] > 0.50 and p_bad["nyquist_sharpness_power"] > 0.85, p_bad
++    assert p_bad["pulse_noise_rel"] > 0.40 and p_bad["nyquist_noise_power"] > 0.85, p_bad
++    assert p_bad["pulse_brightness_luma"] > 10.0 and p_bad["nyquist_brightness_power"] > 0.85, p_bad
++    print(
++        f"[PASS] temporal_pulsing: sharp_pulse={p_bad['pulse_sharpness_rel']:.3f} (nyq={p_bad['nyquist_sharpness_power']:.2f}), "
++        f"bright_pulse={p_bad['pulse_brightness_luma']:.2f} (nyq={p_bad['nyquist_brightness_power']:.2f})"
++    )
++
++
++def test_hud_and_latency() -> None:
++    curr = _base_textured()
++    cv2.rectangle(curr, (10, 10), (90, 40), (15, 15, 15), -1)
++    cv2.putText(curr, "HUD", (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (250, 250, 250), 2)
++    shifted = np.roll(curr, 5, axis=1)
++    rects = [[10 / 256, 10 / 160, 80 / 256, 30 / 160]]
++    h_ok = hud_stability(curr, curr, rects)
++    h_bad = hud_stability(curr, shifted, rects)
++    assert h_ok["hud_mae"] == 0.0 and h_ok["hud_jitter_p95"] == 0.0, h_ok
++    assert h_bad["hud_mae"] > 15.0 and h_bad["hud_jitter_p95"] > 50.0, h_bad
++
++    lat = latency_estimate_ms(30.0, 2.0)
++    assert abs(lat["added_latency_low_lat_ms_estimate"] - (1000.0 / 60.0 + 2.0)) < 1e-3, lat
++    assert "ESTIMATE" in lat["latency_note"]
++    print(f"[PASS] hud_stability & latency_estimate_ms: hud_bad_mae={h_bad['hud_mae']:.2f}, lat_est={lat['added_latency_low_lat_ms_estimate']:.2f} ms")
++
++
++def test_smoke_pipeline_cpu_baselines() -> None:
++    with tempfile.TemporaryDirectory(prefix="fg_sym_unit_") as td:
++        tdir = Path(td)
++        mpath = build_smoke_dataset(tdir / "smoke", w=320, h=180, n_frames=5)
++        rep = evaluate_manifest(mpath, runner="unused", methods=["duplicate", "blend"], params_path=None, runner_args=[], label="unit_cpu")
++        out_dir = tdir / "out"
++        write_outputs(rep, out_dir)
++        assert (out_dir / "symptoms_report.json").exists()
++        assert (out_dir / "symptoms_report.csv").exists()
++        assert (out_dir / "symptoms_report.md").exists()
++        tags = set(rep["methods"]["blend"]["per_tag"].keys())
++        assert tags == {"night-vision", "fast-pan", "HUD", "particles"}, tags
++        # Blend must visibly hurt sharpness_ratio and ghost_energy vs duplicate
++        assert rep["methods"]["blend"]["overall"]["sharpness_ratio"] < 0.85
++        assert rep["methods"]["blend"]["overall"]["ghost_energy"] > 5.0
++        # HUD tag must have finite hud_mae
++        assert not math.isnan(rep["methods"]["blend"]["per_tag"]["HUD"]["hud_mae"])
++    print("[PASS] smoke dataset + eval_symptoms.py CPU baselines + report export (4/4 tags)")
++
++
++def main() -> int:
++    test_sharpness_ratio()
++    test_grain_match()
++    test_ghost_energy()
++    test_halo_error()
++    test_temporal_pulsing()
++    test_hud_and_latency()
++    test_smoke_pipeline_cpu_baselines()
++    print("[ALL PASS] Step 1 symptom metrics unit suite complete.")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

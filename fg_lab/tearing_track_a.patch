@@ -1,0 +1,755 @@
+diff --git a/fg_lab/TEARING_TRACK_A_RESULTS_TEMPLATE.md b/fg_lab/TEARING_TRACK_A_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..1c45e41
+--- /dev/null
++++ b/fg_lab/TEARING_TRACK_A_RESULTS_TEMPLATE.md
+@@ -0,0 +1,27 @@
++# Tearing Fix Milestone — Track A Real Hardware Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **Session Type:** `<TTY DRM / KDE Plasma Wayland (AllowTearing=false) / X11>`
++- **Game & Resolution:** `<e.g., NFS Most Wanted 1280x800 -> 1920x1200 @ 60 Hz>`
++- **Patch:** `fg_lab/tearing_track_a.patch`
++
++## 1. Patch & Build
++- `git apply --check fg_lab/tearing_track_a.patch`: `<PASS / FAIL>`
++- `ninja -C build-alderlake src/gamescope`: `<PASS / FAIL>`
++
++## 2. A/B Comparison (`analyze_track_a_tearing.py`)
++Paste exact stdout from Step 3 (baseline vs `--frame-gen-force-vsync`):
++```text
++<paste A/B table output>
++```
++
++## 3. 10-Minute Soak Run (`--min-duration-sec 600 --assert-zero-off-vblank`)
++Paste exact stdout from Step 4:
++```text
++<paste 10-minute soak output>
++```
++
++## 4. Visual Check & Readiness for Track B
++- Visible horizontal screen tearing during 10-minute soak: `<NONE / DESCRIBE>`
++- [ ] `flips_off_vblank == 0` and `flips_async_submitted == 0` verified in both JSON and CSV
++- [ ] Ready to proceed to **Track B** (Edge-tear metric, confidence calibration, and flags 1–5)
+diff --git a/fg_lab/TEARING_TRACK_A_SESSION_REQUIREMENTS.md b/fg_lab/TEARING_TRACK_A_SESSION_REQUIREMENTS.md
+new file mode 100644
+index 0000000..2ce7990
+--- /dev/null
++++ b/fg_lab/TEARING_TRACK_A_SESSION_REQUIREMENTS.md
+@@ -0,0 +1,39 @@
++# Tearing Fix Milestone — Track A: Session & Flip-Timing Requirements
++
++## 1. Commit/Flip Path Audit (Gamescope FrameGen Mode)
++
++Audit of every place an async/immediate or off-vblank flip could occur when FrameGen is active:
++
++| File & Location | Mechanism | Before `--frame-gen-force-vsync` | With `--frame-gen-force-vsync` |
++|---|---|---|---|
++| `src/steamcompmgr.cpp` (`predicted_present_time`) | Commit latch prediction | Returned `s_PredictedTearingPresentTime` if `commit.async && cv_tearing_enabled` | Forced to vblank-aligned `s_PredictedPresentTime` |
++| `src/steamcompmgr.cpp` (main paint loop) | `FlipType` selection | `FlipType::VRR` could trigger `bShouldPaint = hasRepaint && bVRRCanFlip` without `vblank` | Forces `bForceSyncFlip = true` → `FlipType::Normal` (`vblank`-gated only) |
++| `src/steamcompmgr.cpp` (`paint_all`) | Backend `Present(..., async)` | Passed `eFlipType == FlipType::Async` | Defense-in-depth hard clamp: `async = false` for both real and synthetic frames |
++| `src/Backends/DRMBackend.cpp` (`drm_commit`) | Kernel atomic page-flip flag | Added `DRM_MODE_PAGE_FLIP_ASYNC` whenever `async \|\| g_bForceAsyncFlips` | Explicitly suppresses `DRM_MODE_PAGE_FLIP_ASYNC` while FG + `--frame-gen-force-vsync` are active |
++| `src/rendervulkan.cpp` (nested swapchain) | Vulkan `VkSwapchainKHR` present mode | Hardcoded `VK_PRESENT_MODE_FIFO_KHR` | Remains `VK_PRESENT_MODE_FIFO_KHR` (strictly vsync'd to host compositor) |
++
++## 2. Game Present Mode vs Gamescope Output Flip Isolation
++
++- **Game side (inside Gamescope XWayland/Wayland):** Keeping the game uncapped/mailbox or DXVK `IMMEDIATE` at 30 fps (e.g., via `-r 30` / MangoHud FPS limit or game cap) is **safe** because Gamescope intercepts every game commit into its own compositor texture. With `--frame-gen-force-vsync`, `flips_async_requested` may be non-zero (the game asked for async), while `flips_async_submitted` and `flips_off_vblank` stay **0** (Gamescope presents exclusively on vblank).
++- **Do NOT combine** `--frame-gen-force-vsync` with `--immediate-flips` expecting tearing; `--frame-gen-force-vsync` intentionally overrides `--immediate-flips` and `GAMESCOPE_ALLOW_TEARING` while FrameGen is active.
++
++## 3. Session Requirements: TTY/DRM vs Nested Wayland vs Nested X11
++
++### A. Embedded / TTY DRM Session (`gamescope -e` or launched from a VT / SteamOS) — **Lowest-Jitter Reference**
++- Gamescope owns the DRM CRTC directly and receives kernel `DRM_MODE_PAGE_FLIP_EVENT` vblanks (`backend: "drm"`, `session_based: true`).
++- `--frame-gen-force-vsync` guarantees zero `DRM_MODE_PAGE_FLIP_ASYNC` commits and zero off-vblank flips.
++- Recommended env: `GAMESCOPE_DISABLE_ASYNC_FLIPS=1` as an extra kernel-level belt-and-suspenders guard if testing DRM drivers.
++- Disable VRR (`--adaptive-sync` OFF) during 30→60 fixed-cadence FrameGen verification so the display runs on a fixed 59.88 / 60 Hz vblank grid.
++
++### B. Nested Wayland (KDE Plasma 6 / KWin, GNOME Mutter, Hyprland) — **User's Arch Desktop**
++- Gamescope presents through `WaylandBackend` / `VK_PRESENT_MODE_FIFO_KHR` (`backend: "nested"`, `session_based: false`).
++- Gamescope itself cannot tear in nested Wayland, **but the host compositor can** if the host compositor forces tearing on fullscreen windows:
++  - **KDE Plasma 6 (KWin):** System Settings → Display & Monitor → Compositor → **uncheck "Allow tearing in fullscreen windows"** (or set `AllowTearing=false` in `~/.config/kwinrc` under `[Compositing]`).
++  - **Hyprland:** Set `general { allow_tearing = false }` in `hyprland.conf`.
++  - **GNOME Mutter:** Vsync is enforced by default (experimental tearing must remain disabled).
++- Match Gamescope's `-r <Hz>` / display refresh to the host monitor's exact refresh rate (e.g., `60` for 59.88 Hz) so host `wl_surface.frame` callbacks align 1:1 with Gamescope's synthetic pacing.
++
++### C. Nested X11 (`--backend sdl` under Xorg)
++- X11 tearing depends on the Xorg compositor (Picom / KWin-X11) and driver TearFree option:
++  - For Intel iGPU under Xorg (`xf86-video-intel` or `modesetting`), enable `Option "TearFree" "true"` or run a vsync'd X11 compositor (`picom --vsync`).
++  - Prefer **nested Wayland** (KDE Plasma Wayland) or **TTY DRM** over nested X11 for tear-free FrameGen.
+diff --git a/fg_lab/TEARING_TRACK_A_VERIFY.md b/fg_lab/TEARING_TRACK_A_VERIFY.md
+new file mode 100644
+index 0000000..2cd16de
+--- /dev/null
++++ b/fg_lab/TEARING_TRACK_A_VERIFY.md
+@@ -0,0 +1,78 @@
++# Tearing Fix Milestone — Track A Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/tearing_track_a.patch`.
++
++## 1. Apply patch & rebuild `gamescope`
++```bash
++git apply --check fg_lab/tearing_track_a.patch
++git apply fg_lab/tearing_track_a.patch
++ninja -C build-alderlake src/gamescope
++```
++**Pass criteria:**
++- `git apply --check` exits `0` cleanly.
++- `ninja` compiles `src/main.cpp`, `src/rendervulkan.cpp`, `src/steamcompmgr.cpp`, and `src/Backends/DRMBackend.cpp` cleanly with zero errors.
++- Note: Does **not** touch `WaylandBackend.cpp` or `SDLBackend.cpp` (preserves your local KDE `Ctrl+Alt` scancode patch).
++
++## 2. Verify CLI flags are registered
++```bash
++./build-alderlake/src/gamescope --help | grep -E "frame-gen-(force-vsync|stats-json)"
++```
++**Pass criteria:**
++- Both `--frame-gen-force-vsync` and `--frame-gen-stats-json` appear in `--help`.
++
++## 3. A/B Test (Short 60-second stress run with `--immediate-flips` / VRR)
++Run your game (e.g., 30 fps capped) for ~60 seconds **without** `--frame-gen-force-vsync`, then **with** `--frame-gen-force-vsync`:
++
++**Run A (Baseline — flag OFF):**
++```bash
++./build-alderlake/src/gamescope -w 1280 -h 800 -W 1920 -H 1200 -r 60 \
++  --frame-gen opticalflow --frame-gen-multiplier 2 \
++  --immediate-flips \
++  --frame-gen-stats \
++  --frame-gen-stats-json /tmp/fg_track_a_base.json \
++  --frame-gen-csv /tmp/fg_track_a_base.csv \
++  -- <your_game_command>
++```
++
++**Run B (Candidate — `--frame-gen-force-vsync` ON):**
++```bash
++./build-alderlake/src/gamescope -w 1280 -h 800 -W 1920 -H 1200 -r 60 \
++  --frame-gen opticalflow --frame-gen-multiplier 2 \
++  --immediate-flips --frame-gen-force-vsync \
++  --frame-gen-stats \
++  --frame-gen-stats-json /tmp/fg_track_a_vsync.json \
++  --frame-gen-csv /tmp/fg_track_a_vsync.csv \
++  -- <your_game_command>
++```
++
++**Compare A vs B:**
++```bash
++python3 fg_lab/analyze_track_a_tearing.py \
++  --baseline-json /tmp/fg_track_a_base.json \
++  --stats-json /tmp/fg_track_a_vsync.json \
++  --csv /tmp/fg_track_a_vsync.csv \
++  --assert-zero-off-vblank
++```
++**Pass criteria:**
++- `candidate` reports `force_vsync: true`, `flips_off_vblank: 0`, and `flips_async_submitted: 0`.
++- `[CSV CROSS-CHECK]` matches `flips_off_vblank == 0`.
++- Exits `0` with `[PASS] Track A zero off-vblank & zero async-submitted flips verified.`
++
++## 4. 10-Minute Soak Run (Track A DONE Criterion)
++Ensure your session matches `fg_lab/TEARING_TRACK_A_SESSION_REQUIREMENTS.md` (KDE Plasma "Allow tearing in fullscreen windows" **unchecked**, or TTY DRM with `--adaptive-sync` off), then run for `>= 600` seconds:
++```bash
++./build-alderlake/src/gamescope -w 1280 -h 800 -W 1920 -H 1200 -r 60 \
++  --frame-gen opticalflow --frame-gen-multiplier 2 \
++  --frame-gen-force-vsync --frame-gen-stats \
++  --frame-gen-stats-json /tmp/fg_track_a_10min.json \
++  --frame-gen-csv /tmp/fg_track_a_10min.csv \
++  -- <your_game_command>
++
++python3 fg_lab/analyze_track_a_tearing.py \
++  --stats-json /tmp/fg_track_a_10min.json \
++  --csv /tmp/fg_track_a_10min.csv \
++  --min-duration-sec 600 \
++  --assert-zero-off-vblank
++```
++**Pass criteria:**
++- `elapsed_sec >= 600.0`, `flips_off_vblank == 0`, `flips_async_submitted == 0`, and zero visible horizontal tear lines on screen.
+diff --git a/fg_lab/analyze_track_a_tearing.py b/fg_lab/analyze_track_a_tearing.py
+new file mode 100644
+index 0000000..efb218f
+--- /dev/null
++++ b/fg_lab/analyze_track_a_tearing.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""FG-Lab Tearing Fix Milestone (Track A): Flip-Timing & Off-VBlank Analyzer.
++
++Parses --frame-gen-stats-json and/or --frame-gen-csv from real Gamescope runs,
++compares baseline vs --frame-gen-force-vsync (A/B), and verifies Track A DONE criteria:
++  - flips_off_vblank == 0
++  - flips_async_submitted == 0
++  - optional minimum soak duration (e.g., --min-duration-sec 600 for 10-minute run)
++"""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import sys
++from pathlib import Path
++from typing import Any
++
++
++def load_csv_summary(csv_path: Path) -> dict[str, Any]:
++    total = 0
++    real = 0
++    synth = 0
++    off_vblank = 0
++    vblank_sync_zero = 0
++    first_ts: int | None = None
++    last_ts: int | None = None
++    with csv_path.open("r", newline="") as f:
++        reader = csv.DictReader(f)
++        for row in reader:
++            total += 1
++            if row.get("frame_type") == "synthetic":
++                synth += 1
++            else:
++                real += 1
++            ts = int(row["timestamp_ns"])
++            if first_ts is None:
++                first_ts = ts
++            last_ts = ts
++            if row.get("off_vblank") is not None:
++                if int(row["off_vblank"]) != 0:
++                    off_vblank += 1
++            elif int(row.get("vblank_sync", "1")) == 0:
++                off_vblank += 1
++            if int(row.get("vblank_sync", "1")) == 0:
++                vblank_sync_zero += 1
++    elapsed = ((last_ts - first_ts) / 1e9) if (first_ts is not None and last_ts is not None) else 0.0
++    return {
++        "csv_total_flips": total,
++        "csv_real_flips": real,
++        "csv_synthetic_flips": synth,
++        "csv_flips_off_vblank": off_vblank,
++        "csv_vblank_sync_zero": vblank_sync_zero,
++        "csv_elapsed_sec": elapsed,
++    }
++
++
++def format_row(label: str, d: dict[str, Any]) -> str:
++    ft = d.get("frametime_ms", {})
++    return (
++        f"| {label} | {d.get('force_vsync', 'n/a')} | {d.get('backend', 'n/a')} | "
++        f"{d.get('elapsed_sec', 0.0):.1f} | {d.get('total_flips', 0)} | "
++        f"{d.get('flips_off_vblank', 0)} | {d.get('flips_async_requested', 0)} | "
++        f"{d.get('flips_async_submitted', 0)} | {d.get('vblank_misses', 0)} | "
++        f"{ft.get('mean', 0.0):.2f} | {ft.get('p99', 0.0):.2f} | {ft.get('pct_off_target_gt_2ms', 0.0):.2f}% |"
++    )
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description="Analyze Track A flip-timing telemetry (--frame-gen-stats-json / CSV)")
++    ap.add_argument("--stats-json", required=True, help="Primary --frame-gen-stats-json output path")
++    ap.add_argument("--csv", default=None, help="Optional --frame-gen-csv path to cross-check flips_off_vblank")
++    ap.add_argument("--baseline-json", default=None, help="Optional baseline (without --frame-gen-force-vsync) JSON for A/B table")
++    ap.add_argument("--min-duration-sec", type=float, default=0.0, help="Require elapsed_sec >= this value (e.g., 600 for 10-min soak)")
++    ap.add_argument("--assert-zero-off-vblank", action="store_true", help="Exit non-zero if flips_off_vblank > 0 or flips_async_submitted > 0")
++    args = ap.parse_args()
++
++    cur = json.loads(Path(args.stats_json).read_text())
++    base = json.loads(Path(args.baseline_json).read_text()) if args.baseline_json else None
++
++    print("| Run | force_vsync | Backend | Elapsed (s) | Total Flips | flips_off_vblank | Async Req | Async Sub | VBlank Misses | FT Mean (ms) | FT p99 (ms) | >2ms Off-Target |")
++    print("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
++    if base is not None:
++        print(format_row("baseline", base))
++    print(format_row("candidate", cur))
++
++    failed = False
++    if args.csv:
++        cs = load_csv_summary(Path(args.csv))
++        print(
++            f"\n[CSV CROSS-CHECK] total={cs['csv_total_flips']}, real={cs['csv_real_flips']}, "
++            f"synthetic={cs['csv_synthetic_flips']}, flips_off_vblank={cs['csv_flips_off_vblank']}, "
++            f"elapsed={cs['csv_elapsed_sec']:.1f}s"
++        )
++        if cs["csv_flips_off_vblank"] != cur.get("flips_off_vblank"):
++            print(
++                f"[WARN] CSV flips_off_vblank ({cs['csv_flips_off_vblank']}) != JSON flips_off_vblank ({cur.get('flips_off_vblank')})",
++                file=sys.stderr,
++            )
++
++    if args.min_duration_sec > 0.0 and float(cur.get("elapsed_sec", 0.0)) < args.min_duration_sec:
++        print(
++            f"[FAIL] Elapsed {cur.get('elapsed_sec', 0.0):.1f}s < required {args.min_duration_sec:.1f}s",
++            file=sys.stderr,
++        )
++        failed = True
++
++    if args.assert_zero_off_vblank:
++        if int(cur.get("flips_off_vblank", 1)) != 0 or int(cur.get("flips_async_submitted", 1)) != 0:
++            print(
++                f"[FAIL] Track A criterion violated: flips_off_vblank={cur.get('flips_off_vblank')}, "
++                f"flips_async_submitted={cur.get('flips_async_submitted')}",
++                file=sys.stderr,
++            )
++            failed = True
++        else:
++            print("[PASS] Track A zero off-vblank & zero async-submitted flips verified.")
++
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index 1ff2b83..d1d69a4 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -3298,7 +3298,8 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 		if ( drm->pCRTC != nullptr )
+ 			flags |= DRM_MODE_PAGE_FLIP_EVENT;
+ 
+-		if ( async || g_bForceAsyncFlips )
++		const bool bBlockAsyncForFrameGen = g_bFrameGenForceVsync && ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
++		if ( !bBlockAsyncForFrameGen && ( async || g_bForceAsyncFlips ) )
+ 			flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+ 	}
+ 
+diff --git a/src/fg_telemetry.hpp b/src/fg_telemetry.hpp
+new file mode 100644
+index 0000000..de91366
+--- /dev/null
++++ b/src/fg_telemetry.hpp
+@@ -0,0 +1,225 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++// Live flip-timing, vblank-sync, and frametime telemetry for --frame-gen-stats-json.
++// Thread-confined to the steamcompmgr paint thread; flushes atomically via temp-file rename.
++class CFgTelemetryTracker
++{
++public:
++    void SetTargetRefreshHz( double flRefreshHz )
++    {
++        if ( flRefreshHz > 1.0 && flRefreshHz < 1000.0 )
++            m_flTargetFrameMs = 1000.0 / flRefreshHz;
++    }
++
++    void RecordFlip(
++        uint64_t ulNowNs,
++        bool bSynthetic,
++        bool bVblank,
++        bool bAsyncRequested,
++        bool bAsyncSubmitted,
++        bool bVblankSyncMode,
++        float flGpuFlowMs,
++        float flGpuWarpMs,
++        const char *pszStatsJsonPath,
++        bool bForceVsync,
++        const char *pszBackendName,
++        bool bSessionBased )
++    {
++        if ( m_ulStartNs == 0 )
++            m_ulStartNs = ulNowNs;
++        m_ulLastNs = ulNowNs;
++
++        m_uTotalFlips++;
++        if ( bSynthetic )
++            m_uSyntheticFlips++;
++        else
++            m_uRealFlips++;
++
++        if ( bAsyncRequested )
++            m_uFlipsAsyncRequested++;
++        if ( bAsyncSubmitted )
++            m_uFlipsAsyncSubmitted++;
++
++        const bool bOffVblank = ( !bVblank ) || bAsyncSubmitted || ( !bVblankSyncMode );
++        if ( bOffVblank )
++            m_uFlipsOffVblank++;
++
++        if ( m_ulPrevFlipNs > 0 && ulNowNs > m_ulPrevFlipNs )
++        {
++            const double flFtMs = double( ulNowNs - m_ulPrevFlipNs ) / 1e6;
++            if ( m_vFrametimesMs.size() < k_nMaxSamples )
++                m_vFrametimesMs.push_back( flFtMs );
++
++            if ( flFtMs > m_flTargetFrameMs * 1.5 )
++                m_uVblankMisses++;
++            if ( std::fabs( flFtMs - m_flTargetFrameMs ) > 2.0 )
++                m_uOffTargetGt2Ms++;
++        }
++        m_ulPrevFlipNs = ulNowNs;
++
++        if ( flGpuFlowMs > 0.0f )
++        {
++            m_flGpuFlowMsSum += double( flGpuFlowMs );
++            m_uGpuFlowSamples++;
++        }
++        if ( flGpuWarpMs > 0.0f )
++        {
++            m_flGpuWarpMsSum += double( flGpuWarpMs );
++            m_uGpuWarpSamples++;
++        }
++
++        // Periodic flush every 2 seconds so SIGKILL or abrupt exit still has fresh data
++        if ( pszStatsJsonPath && pszStatsJsonPath[0] && ( ulNowNs - m_ulLastFlushNs >= 2'000'000'000ull ) )
++        {
++            m_ulLastFlushNs = ulNowNs;
++            FlushJson( pszStatsJsonPath, bForceVsync, pszBackendName, bSessionBased );
++        }
++    }
++
++    uint64_t FlipsOffVblank() const { return m_uFlipsOffVblank; }
++    uint64_t TotalFlips() const { return m_uTotalFlips; }
++
++    bool FlushJson(
++        const char *pszPath,
++        bool bForceVsync,
++        const char *pszBackendName,
++        bool bSessionBased ) const
++    {
++        if ( !pszPath || !pszPath[0] )
++            return false;
++
++        std::string tmpPath = std::string( pszPath ) + ".tmp";
++        FILE *f = std::fopen( tmpPath.c_str(), "w" );
++        if ( !f )
++            return false;
++
++        double flMean = 0.0, flStdev = 0.0, flP50 = 0.0, flP95 = 0.0, flP99 = 0.0;
++        double flLow1PctFps = 0.0, flLow01PctFps = 0.0, flPctOffTarget = 0.0;
++
++        if ( !m_vFrametimesMs.empty() )
++        {
++            std::vector<double> sorted = m_vFrametimesMs;
++            std::sort( sorted.begin(), sorted.end() );
++            const size_t n = sorted.size();
++
++            double sum = 0.0;
++            for ( double v : sorted )
++                sum += v;
++            flMean = sum / double( n );
++
++            double var = 0.0;
++            for ( double v : sorted )
++            {
++                const double d = v - flMean;
++                var += d * d;
++            }
++            flStdev = std::sqrt( var / double( n ) );
++
++            auto pct = [&]( double q ) -> double {
++                const size_t idx = std::min( n - 1, size_t( q * double( n - 1 ) ) );
++                return sorted[idx];
++            };
++            flP50 = pct( 0.50 );
++            flP95 = pct( 0.95 );
++            flP99 = pct( 0.99 );
++            const double flP999 = pct( 0.999 );
++
++            flLow1PctFps = ( flP99 > 1e-4 ) ? ( 1000.0 / flP99 ) : 0.0;
++            flLow01PctFps = ( flP999 > 1e-4 ) ? ( 1000.0 / flP999 ) : 0.0;
++            flPctOffTarget = 100.0 * double( m_uOffTargetGt2Ms ) / double( n );
++        }
++
++        const double flElapsedSec = ( m_ulLastNs > m_ulStartNs ) ? double( m_ulLastNs - m_ulStartNs ) / 1e9 : 0.0;
++        const double flFlowAvg = m_uGpuFlowSamples ? ( m_flGpuFlowMsSum / double( m_uGpuFlowSamples ) ) : 0.0;
++        const double flWarpAvg = m_uGpuWarpSamples ? ( m_flGpuWarpMsSum / double( m_uGpuWarpSamples ) ) : 0.0;
++        const char *pszBe = ( pszBackendName && pszBackendName[0] ) ? pszBackendName : "unknown";
++
++        std::fprintf( f,
++            "{\n"
++            "  \"force_vsync\": %s,\n"
++            "  \"backend\": \"%s\",\n"
++            "  \"session_based\": %s,\n"
++            "  \"elapsed_sec\": %.3f,\n"
++            "  \"target_frame_ms\": %.3f,\n"
++            "  \"total_flips\": %llu,\n"
++            "  \"real_flips\": %llu,\n"
++            "  \"synthetic_flips\": %llu,\n"
++            "  \"flips_off_vblank\": %llu,\n"
++            "  \"flips_async_requested\": %llu,\n"
++            "  \"flips_async_submitted\": %llu,\n"
++            "  \"vblank_misses\": %llu,\n"
++            "  \"frametime_samples\": %zu,\n"
++            "  \"frametime_ms\": {\n"
++            "    \"mean\": %.4f,\n"
++            "    \"stdev\": %.4f,\n"
++            "    \"p50\": %.4f,\n"
++            "    \"p95\": %.4f,\n"
++            "    \"p99\": %.4f,\n"
++            "    \"low_1pct_fps\": %.2f,\n"
++            "    \"low_0_1pct_fps\": %.2f,\n"
++            "    \"pct_off_target_gt_2ms\": %.3f\n"
++            "  },\n"
++            "  \"gpu_pass_ms\": {\n"
++            "    \"flow_avg\": %.4f,\n"
++            "    \"flow_samples\": %llu,\n"
++            "    \"warp_avg\": %.4f,\n"
++            "    \"warp_samples\": %llu,\n"
++            "    \"total_avg\": %.4f\n"
++            "  }\n"
++            "}\n",
++            bForceVsync ? "true" : "false",
++            pszBe,
++            bSessionBased ? "true" : "false",
++            flElapsedSec,
++            m_flTargetFrameMs,
++            (unsigned long long)m_uTotalFlips,
++            (unsigned long long)m_uRealFlips,
++            (unsigned long long)m_uSyntheticFlips,
++            (unsigned long long)m_uFlipsOffVblank,
++            (unsigned long long)m_uFlipsAsyncRequested,
++            (unsigned long long)m_uFlipsAsyncSubmitted,
++            (unsigned long long)m_uVblankMisses,
++            m_vFrametimesMs.size(),
++            flMean, flStdev, flP50, flP95, flP99, flLow1PctFps, flLow01PctFps, flPctOffTarget,
++            flFlowAvg, (unsigned long long)m_uGpuFlowSamples,
++            flWarpAvg, (unsigned long long)m_uGpuWarpSamples,
++            flFlowAvg + flWarpAvg );
++
++        std::fclose( f );
++        std::rename( tmpPath.c_str(), pszPath );
++        return true;
++    }
++
++private:
++    static constexpr size_t k_nMaxSamples = 100'000u;
++
++    double m_flTargetFrameMs = 16.6667;
++    uint64_t m_ulStartNs = 0;
++    uint64_t m_ulLastNs = 0;
++    uint64_t m_ulPrevFlipNs = 0;
++    uint64_t m_ulLastFlushNs = 0;
++
++    uint64_t m_uTotalFlips = 0;
++    uint64_t m_uRealFlips = 0;
++    uint64_t m_uSyntheticFlips = 0;
++    uint64_t m_uFlipsOffVblank = 0;
++    uint64_t m_uFlipsAsyncRequested = 0;
++    uint64_t m_uFlipsAsyncSubmitted = 0;
++    uint64_t m_uVblankMisses = 0;
++    uint64_t m_uOffTargetGt2Ms = 0;
++
++    double m_flGpuFlowMsSum = 0.0;
++    uint64_t m_uGpuFlowSamples = 0;
++    double m_flGpuWarpMsSum = 0.0;
++    uint64_t m_uGpuWarpSamples = 0;
++
++    std::vector<double> m_vFrametimesMs;
++};
+diff --git a/src/main.cpp b/src/main.cpp
+index 1ddacc2..bf96727 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -88,6 +88,8 @@ const struct option *gamescope_options = (struct option[]){
+ 	{ "frame-gen-params", required_argument, nullptr, 0 },
+ 	{ "frame-gen-print-config", no_argument, nullptr, 0 },
+ 	{ "frame-gen-stats", no_argument, nullptr, 0 },
++	{ "frame-gen-stats-json", required_argument, nullptr, 0 },
++	{ "frame-gen-force-vsync", no_argument, nullptr, 0 },
+ 	{ "rt", no_argument, nullptr, 0 },
+ 	{ "prefer-vk-device", required_argument, 0 },
+ 	{ "expose-wayland", no_argument, 0 },
+@@ -218,6 +220,8 @@ const char usage[] =
+ 	"  --frame-gen-mask               static HUD rect in normalized 0..1 coords: x,y,w,h (e.g. 0.80,0.75,0.20,0.25)\n"
+ 	"  --frame-gen-params             load tunable FrameGen shader constants from fg_params.json\n"
+ 	"  --frame-gen-stats              log per-pass Vulkan GPU timestamps for frame-gen flow & warp\n"
++	"  --frame-gen-stats-json         write live flip-timing, flips_off_vblank & frametime JSON stats to path\n"
++	"  --frame-gen-force-vsync        force strictly vblank-synced flips (block async/immediate & VRR off-vblank flips in FG mode)\n"
+ 	"  --expose-wayland               support wayland clients using xdg-shell\n"
+ 	"  -s, --mouse-sensitivity        multiply mouse movement by given decimal number\n"
+ 	"  --backend                      select rendering backend\n"
+@@ -373,6 +377,8 @@ bool g_bFrameGenAdaptive = true;
+ bool g_bFrameGenAutoBudget = false;
+ float g_flFrameGenMask[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ const char *g_sFrameGenCsvPath = nullptr;
++const char *g_sFrameGenStatsJsonPath = nullptr;
++bool g_bFrameGenForceVsync = false;
+ FgTunableParams_t g_fgParams{};
+ 
+ static void framegen_notify( const char *pszMsg )
+@@ -1022,6 +1028,10 @@ int main(int argc, char **argv)
+ 					else { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.35f; bPresetFgSharpness = true; }
+ 				} else if (strcmp(opt_name, "frame-gen-stats") == 0) {
+ 					g_bFrameGenStats = true;
++				} else if (strcmp(opt_name, "frame-gen-stats-json") == 0) {
++					g_sFrameGenStatsJsonPath = optarg;
++				} else if (strcmp(opt_name, "frame-gen-force-vsync") == 0) {
++					g_bFrameGenForceVsync = true;
+ 				} else if (strcmp(opt_name, "rt") == 0) {
+ 					g_bRt = true;
+ 				} else if (strcmp(opt_name, "prefer-vk-device") == 0) {
+diff --git a/src/main.hpp b/src/main.hpp
+index 334f977..6fcf128 100644
+--- a/src/main.hpp
++++ b/src/main.hpp
+@@ -224,6 +224,10 @@ extern bool g_bFrameGenAdaptive;
+ extern bool g_bFrameGenAutoBudget;
+ extern float g_flFrameGenMask[4]; // normalized x,y,w,h static HUD lock rect
+ extern const char *g_sFrameGenCsvPath;
++extern const char *g_sFrameGenStatsJsonPath;
++extern bool g_bFrameGenForceVsync;
++extern std::atomic<float> g_flLastFrameGenFlowMs;
++extern std::atomic<float> g_flLastFrameGenWarpMs;
+ extern FgTunableParams_t g_fgParams;
+ 
+ void gamescope_cycle_framegen_mode();
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 4e29abb..bc927f0 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4296,8 +4296,8 @@ static_assert( sizeof( FrameGenLumaPushData_t ) <= k_nFrameGenUboParityLimit, "F
+ static_assert( sizeof( FrameGenFlowPushData_t ) <= k_nFrameGenUboParityLimit, "FrameGenFlowPushData_t exceeds 256-byte UBO slot" );
+ static_assert( sizeof( FrameGenPushData_t )     <= k_nFrameGenUboParityLimit, "FrameGenPushData_t exceeds 256-byte UBO slot" );
+ 
+-static std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
+-static std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
++std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
++std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
+ 
+ struct RcasPushData_t
+ {
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 87641e5..a47b414 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -80,6 +80,8 @@
+ #include <inttypes.h>
+ 
+ #include "main.hpp"
++#include "fg_telemetry.hpp"
++static CFgTelemetryTracker s_fgTelemetry;
+ #include "wlserver.hpp"
+ #include "rendervulkan.hpp"
+ #include "steamcompmgr.hpp"
+@@ -3651,6 +3653,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGen
+ 		}
+ 	}
+ 
++	if ( g_bFrameGenForceVsync && frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF )
++		async = false;
++
+ 	if ( pConnector && pConnector->Present( &frameInfo, async ) != 0 )
+ 	{
+ 		return;
+@@ -8173,7 +8178,8 @@ static uint64_t s_PredictedRefreshGrid = 0;
+ 
+ static uint64_t predicted_present_time( const commit_t &commit )
+ {
+-	return commit.async && cv_tearing_enabled && GetBackend()->SupportsTearing()
++	const bool bFgForceVsync = g_bFrameGenForceVsync && ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
++	return !bFgForceVsync && commit.async && cv_tearing_enabled && GetBackend()->SupportsTearing()
+ 		? s_PredictedTearingPresentTime : s_PredictedPresentTime;
+ }
+ 
+@@ -11160,13 +11166,14 @@ steamcompmgr_main(int argc, char **argv)
+ 			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
+ 			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
+ 			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
+-			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus );
++			const bool bFrameGenEnabledNow = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
++			const bool bFgForceVsyncNow = g_bFrameGenForceVsync && bFrameGenEnabledNow;
++			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus ) || bFgForceVsyncNow;
+ 
+ 			// If we are compositing, always force sync flips because we currently wait
+ 			// for composition to finish before submitting.
+ 			// If we want to do async + composite, we should set up syncfile stuff and have DRM wait on it.
+ 			const bool bSurfaceWantsAsync = (pPaintFocus->HeldCommits[HELD_COMMIT_BASE] != nullptr && pPaintFocus->HeldCommits[HELD_COMMIT_BASE]->async);
+-			const bool bFrameGenEnabledNow = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
+ 			// Force vblank-synced pacing when FrameGen is active so real & synthetic frames alternate cleanly
+ 			const bool bTearing = !bFrameGenEnabledNow && cv_tearing_enabled && GetBackend()->SupportsTearing() && bSurfaceWantsAsync;
+ 
+@@ -11338,35 +11345,61 @@ steamcompmgr_main(int argc, char **argv)
+ 
+ 			if ( bShouldPaint )
+ 			{
+-				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame );
++				const bool bFlipAsync = bFgForceVsyncNow ? false : ( eFlipType == FlipType::Async );
++				const bool bVblankSyncMode = ( eFlipType == FlipType::Normal );
++				const bool bFlipOffVblank = ( !vblank ) || bFlipAsync || ( !bVblankSyncMode );
+ 
+-				if ( g_sFrameGenCsvPath && bCanFrameGen )
++				paint_all( pPaintFocus, bFlipAsync, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame );
++
++				if ( bCanFrameGen && ( g_sFrameGenCsvPath || g_sFrameGenStatsJsonPath ) )
+ 				{
+-					static FILE *s_pFrameGenCsv = nullptr;
+-					static uint64_t s_ulPrevCsvNs = 0;
+-					if ( !s_pFrameGenCsv )
++					const uint64_t ulFlipNowNs = get_time_in_nanos();
++					if ( g_nOutputRefresh > 0 )
++						s_fgTelemetry.SetTargetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
++					const char *pszBeName = GetBackend()->IsSessionBased() ? "drm" : "nested";
++					s_fgTelemetry.RecordFlip(
++						ulFlipNowNs,
++						bFrameGenSynthetic,
++						vblank,
++						bSurfaceWantsAsync,
++						bFlipAsync,
++						bVblankSyncMode,
++						g_flLastFrameGenFlowMs.load(),
++						g_flLastFrameGenWarpMs.load(),
++						g_sFrameGenStatsJsonPath,
++						g_bFrameGenForceVsync,
++						pszBeName,
++						GetBackend()->IsSessionBased() );
++
++					if ( g_sFrameGenCsvPath )
+ 					{
+-						s_pFrameGenCsv = fopen( g_sFrameGenCsvPath, "w" );
++						static FILE *s_pFrameGenCsv = nullptr;
++						static uint64_t s_ulPrevCsvNs = 0;
++						if ( !s_pFrameGenCsv )
++						{
++							s_pFrameGenCsv = fopen( g_sFrameGenCsvPath, "w" );
++							if ( s_pFrameGenCsv )
++							{
++								setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
++								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum\n" );
++							}
++						}
+ 						if ( s_pFrameGenCsv )
+ 						{
+-							setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
+-							fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync\n" );
++							const double flFtMs = s_ulPrevCsvNs ? double( ulFlipNowNs - s_ulPrevCsvNs ) / 1e6 : 0.0;
++							s_ulPrevCsvNs = ulFlipNowNs;
++							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu\n",
++								(unsigned long long)ulFlipNowNs,
++								bFrameGenSynthetic ? "synthetic" : "real",
++								flFtMs,
++								s_flRealFrameIntervalNs / 1e6,
++								bFrameGenSynthetic ? flFrameGenAlpha : 1.0f,
++								nFrameGenMult,
++								bVblankSyncMode ? 1 : 0,
++								bFlipOffVblank ? 1 : 0,
++								(unsigned long long)s_fgTelemetry.FlipsOffVblank() );
+ 						}
+ 					}
+-					if ( s_pFrameGenCsv )
+-					{
+-						const uint64_t ulCsvNow = get_time_in_nanos();
+-						const double flFtMs = s_ulPrevCsvNs ? double( ulCsvNow - s_ulPrevCsvNs ) / 1e6 : 0.0;
+-						s_ulPrevCsvNs = ulCsvNow;
+-						fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d\n",
+-							(unsigned long long)ulCsvNow,
+-							bFrameGenSynthetic ? "synthetic" : "real",
+-							flFtMs,
+-							s_flRealFrameIntervalNs / 1e6,
+-							bFrameGenSynthetic ? flFrameGenAlpha : 1.0f,
+-							nFrameGenMult,
+-							eFlipType == FlipType::Normal ? 1 : 0 );
+-					}
+ 				}
+ 
+ 				bPainted = true;
+@@ -11450,6 +11483,11 @@ steamcompmgr_main(int argc, char **argv)
+ 		vblank = false;
+ 	}
+ 
++	if ( g_sFrameGenStatsJsonPath && s_fgTelemetry.TotalFlips() > 0 )
++	{
++		const bool bSess = GetBackend() && GetBackend()->IsSessionBased();
++		s_fgTelemetry.FlushJson( g_sFrameGenStatsJsonPath, g_bFrameGenForceVsync, bSess ? "drm" : "nested", bSess );
++	}
+ 	steamcompmgr_exit();
+ }
+ 

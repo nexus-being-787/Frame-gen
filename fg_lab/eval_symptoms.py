@@ -43,6 +43,12 @@ SUMMARY_COLS = [
     "hud_jitter_p95",
     "psnr_db",
     "ssim",
+    "turn_judder_px",
+    "turn_step_alternation",
+    "scene_cut_rate",
+    "fallback_frac",
+    "mean_conf",
+    "flow_mag_p95",
     "gpu_total_ms_measured",
     "added_latency_low_lat_ms_estimate",
 ]
@@ -74,10 +80,10 @@ def _run_method_on_clip(
     params_path: str | None,
     runner_args: list[str],
     work_dir: Path,
-) -> tuple[list[np.ndarray], list[np.ndarray | None], float, str]:
+) -> tuple[list[np.ndarray], list[np.ndarray | None], float, str, dict[str, float]]:
     n_pairs = len(real_paths) - 1
     if method == "duplicate":
-        return [real_imgs[i + 1].copy() for i in range(n_pairs)], [None] * n_pairs, 0.0, "CPU-baseline"
+        return [real_imgs[i + 1].copy() for i in range(n_pairs)], [None] * n_pairs, 0.0, "CPU-baseline", {}
     if method == "blend":
         gens = [
             np.clip(
@@ -87,7 +93,7 @@ def _run_method_on_clip(
             ).astype(np.uint8)
             for i in range(n_pairs)
         ]
-        return gens, [None] * n_pairs, 0.0, "CPU-baseline"
+        return gens, [None] * n_pairs, 0.0, "CPU-baseline", {}
 
     out_dir = work_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +120,7 @@ def _run_method_on_clip(
     gens: list[np.ndarray] = []
     occls: list[np.ndarray | None] = []
     gpu_ms_list: list[float] = []
+    flow_stat_rows: list[dict[str, Any]] = []
     device_name = "unknown"
 
     for idx in range(n_pairs):
@@ -131,9 +138,19 @@ def _run_method_on_clip(
             meta = json.loads(jp.read_text())
             device_name = meta.get("device", device_name)
             gpu_ms_list.append(float(meta.get("pass_ms", {}).get("total", 0.0)))
+            if "flow_stats" in meta:
+                flow_stat_rows.append(meta["flow_stats"])
 
     gpu_avg = float(np.mean(gpu_ms_list)) if gpu_ms_list else 0.0
-    return gens, occls, gpu_avg, device_name
+    fdiag: dict[str, float] = {}
+    if flow_stat_rows:
+        fdiag = {
+            "scene_cut_rate": float(np.mean([1.0 if r.get("scene_cut") else 0.0 for r in flow_stat_rows])),
+            "fallback_frac": float(np.mean([float(r.get("fallback_frac", 0.0)) for r in flow_stat_rows])),
+            "mean_conf": float(np.mean([float(r.get("mean_conf", 0.0)) for r in flow_stat_rows])),
+            "flow_mag_p95": float(np.mean([float(r.get("flow_mag_p95", 0.0)) for r in flow_stat_rows])),
+        }
+    return gens, occls, gpu_avg, device_name, fdiag
 
 
 def evaluate_manifest(
@@ -176,7 +193,7 @@ def evaluate_manifest(
                 if any(im is None for im in real_imgs):
                     raise RuntimeError(f"Failed to read input frames for clip {cid}")
 
-                gens, occls, gpu_ms, dev = _run_method_on_clip(
+                gens, occls, gpu_ms, dev, fdiag = _run_method_on_clip(
                     method,
                     runner,
                     real_paths,
@@ -201,6 +218,7 @@ def evaluate_manifest(
                     "tags": clip.get("tags", []),
                     "device": dev,
                     **res["summary"],
+                    **fdiag,
                 }
                 clip_rows.append(row)
                 for tag in clip.get("tags", ["untagged"]):
@@ -248,15 +266,15 @@ def write_outputs(report: dict[str, Any], out_dir: Path, compare_path: Path | No
         lines.append(f"## Method: `{method}` (Device: `{mdata['device']}`)")
         lines.append("")
         lines.append(
-            "| Tag | Sharp Ratio | Grain Ratio | Ghost Err | Halo Err | Pulse Sharp | Pulse Noise | Pulse Luma | HUD MAE | HUD p95 | PSNR (dB) | GPU ms | Est. Lat (ms) |"
+            "| Tag | Sharp Ratio | Grain Ratio | Ghost Err | Halo Err | Turn Judder (px) | Step Alt | Fallback | Mean Conf | Flow p95 | HUD MAE | PSNR (dB) | GPU ms |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for tag, v in list(mdata["per_tag"].items()) + [("OVERALL", mdata["overall"])]:
             lines.append(
                 f"| {tag} | {_fmt(v['sharpness_ratio'])} | {_fmt(v['grain_ratio'])} | {_fmt(v['ghost_energy'], 2)} | "
-                f"{_fmt(v['halo_error'], 2)} | {_fmt(v['pulse_sharpness_rel'])} | {_fmt(v['pulse_noise_rel'])} | "
-                f"{_fmt(v['pulse_brightness_luma'], 2)} | {_fmt(v['hud_mae'], 2)} | {_fmt(v['hud_jitter_p95'], 2)} | "
-                f"{_fmt(v['psnr_db'], 2)} | {_fmt(v['gpu_total_ms_measured'], 3)} | {_fmt(v['added_latency_low_lat_ms_estimate'], 2)} |"
+                f"{_fmt(v['halo_error'], 2)} | {_fmt(v['turn_judder_px'], 2)} | {_fmt(v['turn_step_alternation'])} | "
+                f"{_fmt(v['fallback_frac'])} | {_fmt(v['mean_conf'])} | {_fmt(v['flow_mag_p95'], 1)} | "
+                f"{_fmt(v['hud_mae'], 2)} | {_fmt(v['psnr_db'], 2)} | {_fmt(v['gpu_total_ms_measured'], 3)} |"
             )
         lines.append("")
 

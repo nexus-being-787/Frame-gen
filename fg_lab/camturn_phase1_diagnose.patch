@@ -1,0 +1,1313 @@
+diff --git a/fg_lab/CAMTURN_PHASE1_RESULTS_TEMPLATE.md b/fg_lab/CAMTURN_PHASE1_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..25e092b
+--- /dev/null
++++ b/fg_lab/CAMTURN_PHASE1_RESULTS_TEMPLATE.md
+@@ -0,0 +1,27 @@
++# Camera-Turn Robustness — Phase 1 Real Hardware Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **GPU / Driver:** `<e.g., Intel UHD Graphics (ADL-P GT2) / Mesa ANV ...>`
++- **Game tested live:** `<e.g., Black Ops 1 / NFS Most Wanted / RDR 2>`
++- **Patch:** `fg_lab/camturn_phase1_diagnose.patch`
++
++## 1. Patch, Build & Unit Tests
++- `git apply --check fg_lab/camturn_phase1_diagnose.patch`: `<PASS / FAIL>`
++- `ninja -C build-alderlake src/gamescope src/fg_headless_runner`: `<PASS / FAIL>`
++- `python3 fg_lab/test_camera_turn_metrics.py`: `<PASS / FAIL>`
++
++## 2. Camera-Turn Synthetic Baseline (`fg_lab/quality_reports/camturn_phase1_baseline/symptoms_report.md`)
++Paste the generated Markdown report verbatim:
++```markdown
++<paste symptoms_report.md>
++```
++
++## 3. Live Game Diagnostics (`analyze_track_a_tearing.py`)
++Paste stdout (including `[SKIPPED VBLANKS]` and `[FLOW DIAGNOSTICS]`):
++```text
++<paste output>
++```
++
++## 4. Ready for Phase 2?
++- [ ] Baseline `camturn_phase1_baseline/symptoms_report.json` saved for Phase 2 A/B `--compare`
++- [ ] Proceed to **Phase 2** (global-motion estimation, scene-cut vs fast-motion discrimination, global-motion fallback, dynamic search/prior, temporal flow stabilization)
+diff --git a/fg_lab/CAMTURN_PHASE1_VERIFY.md b/fg_lab/CAMTURN_PHASE1_VERIFY.md
+new file mode 100644
+index 0000000..0643235
+--- /dev/null
++++ b/fg_lab/CAMTURN_PHASE1_VERIFY.md
+@@ -0,0 +1,53 @@
++# Camera-Turn Robustness — Phase 1 (Diagnosis) Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/camturn_phase1_diagnose.patch` on top of `fg_lab/tearing_track_a2.patch`.
++
++> Note: Phase 1 modifies C++ and Python only (no GLSL shaders changed).
++
++## 1. Apply patch, rebuild & run CPU unit tests
++```bash
++git apply --check fg_lab/camturn_phase1_diagnose.patch
++git apply fg_lab/camturn_phase1_diagnose.patch
++ninja -C build-alderlake src/gamescope src/fg_headless_runner
++python3 fg_lab/test_camera_turn_metrics.py
++```
++**Pass criteria:**
++- `git apply --check` exits `0`.
++- `ninja` compiles `gamescope` and `fg_headless_runner` cleanly.
++- `test_camera_turn_metrics.py` prints `[ALL PASS] Camera-Turn Phase 1 unit suite complete.`
++
++## 2. Build synthetic camera-turn clips & measure Phase 1 baseline (with `turn_judder` + `flow_stats`)
++```bash
++python3 fg_lab/build_camera_turn_clips.py --out-dir fg_lab/camera_turn_smoke
++
++python3 fg_lab/eval_symptoms.py \
++  --manifest fg_lab/camera_turn_smoke/manifest.json \
++  --runner build-alderlake/src/fg_headless_runner \
++  --params fg_lab/fg_params.json \
++  --methods framegen,duplicate,blend \
++  --out-dir fg_lab/quality_reports/camturn_phase1_baseline \
++  --label camturn_phase1_baseline
++
++cat fg_lab/quality_reports/camturn_phase1_baseline/symptoms_report.md
++```
++**Pass criteria:**
++- `symptoms_report.md` populates `Turn Judder (px)`, `Step Alt`, `Fallback`, `Mean Conf`, and `Flow p95` for `camera-turn`, `fast-pan`, `rotation-parallax`, `HUD`, and `OVERALL`.
++
++## 3. Live game diagnostic run (e.g., Black Ops 1 / NFS / RDR 2 with fast camera turns)
++```bash
++./build-alderlake/src/gamescope -w 1280 -h 800 -W 1920 -H 1200 -r 60 \
++  --frame-gen opticalflow --frame-gen-multiplier 2 \
++  --frame-gen-force-vsync --frame-gen-stats \
++  --frame-gen-stats-json /tmp/fg_camturn_p1.json \
++  --frame-gen-csv /tmp/fg_camturn_p1.csv \
++  -- <your_game_command>
++
++python3 fg_lab/analyze_track_a_tearing.py \
++  --stats-json /tmp/fg_camturn_p1.json \
++  --csv /tmp/fg_camturn_p1.csv \
++  --max-skipped-vblank-pct 1.0 \
++  --assert-zero-off-vblank
++```
++**Pass criteria:**
++- Prints `[SKIPPED VBLANKS]` and `[FLOW DIAGNOSTICS]` (`scene_cuts`, `fallback_frac`, `mean_conf`, `flow_mag(p50/p95/p99)`, `synth_skipped`, `synth_dup`).
++- `/tmp/fg_camturn_p1.csv` contains the extended columns (`scene_cut,fallback_frac,mean_conf,flow_mag_p50,flow_mag_p95,flow_mag_p99,synth_skipped,synth_duplicated`).
+diff --git a/fg_lab/REAL_GAME_CAPTURE_PROTOCOL.md b/fg_lab/REAL_GAME_CAPTURE_PROTOCOL.md
+new file mode 100644
+index 0000000..70e0849
+--- /dev/null
++++ b/fg_lab/REAL_GAME_CAPTURE_PROTOCOL.md
+@@ -0,0 +1,56 @@
++# Real-Game Lossless 60 fps Capture Protocol (NFS, RDR 2, Black Ops 1)
++
++Use this protocol to capture ground-truth 60 fps clips for `fg_lab/eval_symptoms.py` (even frames = 30 fps inputs, odd frames = 60 fps ground-truth midpoints).
++
++## 1. In-Game Setup
++- Disable motion blur *only* if capturing clean-motion clips; keep it **ON** for the `camera-turn` / `motion-blur` stress clips.
++- Set the game to a **locked native 60 fps** (lower resolution/settings if needed, e.g. `1280×720` or `1280×800`, so the game produces 60 unique frames/sec with **no** duplicate frames and **FrameGen OFF**).
++- Disable MangoHud / Steam overlay during capture (so overlays don't pollute flow/PSNR), unless specifically capturing a `HUD` clip.
++
++## 2. Lossless 60 fps Recording (Arch Linux / Wayland)
++Using `gpu-screen-recorder` or `ffmpeg` (lossless `libx264 -crf 0` or `ffv1`):
++```bash
++# Option A: OBS / FFmpeg lossless MKV (no chroma subsampling loss if using rgb24/gbrp)
++ffmpeg -f kmsgrab -framerate 60 -i - -vf 'hwdownload,format=bgr0' \
++  -c:v libx264rgb -crf 0 -preset ultrafast -t 8 capture_60fps.mkv
++```
++Or record an 8-second clip in OBS with **Output → Custom FFmpeg → `ffv1` or `libx264rgb` (`crf=0`)**, 60 fps, native game resolution.
++
++## 3. Extract Clean 60 fps PNG Triplet Sequence (61 frames = 1.0 s)
++Verify no duplicate frames exist in the 60 fps source, then extract an **odd** number of consecutive PNG frames (e.g. `61` frames = 31 real 30 fps frames + 30 GT midpoints):
++```bash
++mkdir -p fg_lab/real_clips/nfs_turn_01
++ffmpeg -i capture_60fps.mkv -ss 00:00:02.0 -frames:v 61 -vsync 0 \
++  fg_lab/real_clips/nfs_turn_01/frame_%04d.png
++```
++
++## 4. Recommended Clips & Scenario Tags
++| Clip ID | Game | Action to Perform | Tags | Normalized `hud_rects` `[x, y, w, h]` |
++|---|---|---|---|---|
++| `nfs_hairpin_01` | NFS Most Wanted | High-speed hairpin drift + camera swing | `["camera-turn", "fast-pan", "HUD"]` | `[[0.00, 0.65, 0.20, 0.35], [0.80, 0.65, 0.20, 0.35]]` |
++| `rdr2_horse_turn_01` | RDR 2 | Fast 180° camera orbit around Arthur + trees parallax | `["camera-turn", "rotation-parallax", "HUD"]` | `[[0.02, 0.72, 0.16, 0.24]]` |
++| `rdr2_campfire_01` | RDR 2 | Night camp with sparks/smoke + slow pan | `["particles", "night-vision"]` | `[]` |
++| `bo1_whip_01` | Black Ops 1 | Quick 90° mouse flick indoors with HUD | `["camera-turn", "HUD"]` | `[[0.02, 0.02, 0.18, 0.18], [0.78, 0.82, 0.20, 0.16]]` |
++
++## 5. Manifest Format (`fg_lab/real_clips/manifest.json`)
++```json
++{
++  "dataset": "real_game_camera_turns",
++  "fps_source": 60.0,
++  "fps_input": 30.0,
++  "clips": [
++    {
++      "clip_id": "nfs_hairpin_01",
++      "game": "NFS Most Wanted",
++      "split": "test",
++      "base_fps": 30.0,
++      "tags": ["camera-turn", "fast-pan", "HUD"],
++      "hud_rects": [[0.00, 0.65, 0.20, 0.35], [0.80, 0.65, 0.20, 0.35]],
++      "frames_dir": "nfs_turn_01",
++      "frames": ["frame_0001.png", "frame_0002.png", "..."],
++      "license": "personal-capture-not-redistributed"
++    }
++  ]
++}
++```
++Run `python3 fg_lab/eval_symptoms.py --manifest fg_lab/real_clips/manifest.json ...` to score real-game clips with zero code changes.
+diff --git a/fg_lab/analyze_track_a_tearing.py b/fg_lab/analyze_track_a_tearing.py
+index 977642a..638faaf 100644
+--- a/fg_lab/analyze_track_a_tearing.py
++++ b/fg_lab/analyze_track_a_tearing.py
+@@ -93,6 +93,8 @@ def main() -> int:
+     ap.add_argument("--baseline-json", default=None, help="Optional baseline JSON for A/B comparison")
+     ap.add_argument("--min-duration-sec", type=float, default=0.0, help="Require elapsed_sec >= min - 1.0s (e.g., 600 for 10-min soak)")
+     ap.add_argument("--assert-zero-off-vblank", action="store_true", help="Fail if any off-vblank, async, DRM seq_delta==0, WL non-vsync, or CSV mismatch occurs")
++    ap.add_argument("--max-skipped-vblank-pct", type=float, default=None, help="Fail if skipped_vblank_pct exceeds this percentage (Track A.2 follow-up)")
++    ap.add_argument("--max-skipped-vblanks", type=int, default=None, help="Fail if skipped_vblanks exceeds this absolute count (Track A.2 follow-up)")
+     args = ap.parse_args()
+ 
+     cur = json.loads(Path(args.stats_json).read_text())
+@@ -104,6 +106,22 @@ def main() -> int:
+         print(format_flip_row("baseline", base))
+     print(format_flip_row("candidate", cur))
+     print_gpu_pass_table(cur)
++    hr_cur = cur.get("hardware_reality", {})
++    if "skipped_vblanks" in hr_cur:
++        print(
++            f"\n[SKIPPED VBLANKS] skipped={hr_cur.get('skipped_vblanks', 0)} "
++            f"({hr_cur.get('skipped_vblank_pct', 0.0):.3f}%), "
++            f"drm_seq_gt_1={hr_cur.get('drm_seq_delta_gt_1', 0)}, "
++            f"present_skipped={hr_cur.get('present_skipped_vblanks', 0)}"
++        )
++    fd_cur = cur.get("flow_diagnostics", {})
++    if fd_cur and fd_cur.get("samples", 0) > 0:
++        print(
++            f"[FLOW DIAGNOSTICS] samples={fd_cur['samples']}, scene_cuts={fd_cur.get('scene_cut_triggers', 0)}, "
++            f"fallback_frac={fd_cur.get('mean_fallback_frac', 0.0):.3f}, mean_conf={fd_cur.get('mean_conf', 0.0):.3f}, "
++            f"flow_mag(p50/p95/p99)={fd_cur.get('flow_mag_p50', 0.0):.1f}/{fd_cur.get('flow_mag_p95', 0.0):.1f}/{fd_cur.get('flow_mag_p99', 0.0):.1f} px, "
++            f"synth_skipped={cur.get('synthetic_skipped', 0)}, synth_dup={cur.get('synthetic_duplicated', 0)}"
++        )
+ 
+     # Evaluate ALL checks before printing any PASS/FAIL verdict!
+     failures: list[str] = []
+@@ -142,6 +160,15 @@ def main() -> int:
+         if int(hr.get("wl_feedback_no_vsync", 0)) != 0:
+             failures.append(f"Wayland non-vsync presents detected: wl_feedback_no_vsync={hr.get('wl_feedback_no_vsync')}")
+ 
++    if args.max_skipped_vblank_pct is not None:
++        sk_pct = float(cur.get("hardware_reality", {}).get("skipped_vblank_pct", 0.0))
++        if sk_pct > args.max_skipped_vblank_pct:
++            failures.append(f"skipped_vblank_pct={sk_pct:.3f}% > threshold {args.max_skipped_vblank_pct:.3f}%")
++    if args.max_skipped_vblanks is not None:
++        sk_cnt = int(cur.get("hardware_reality", {}).get("skipped_vblanks", 0))
++        if sk_cnt > args.max_skipped_vblanks:
++            failures.append(f"skipped_vblanks={sk_cnt} > threshold {args.max_skipped_vblanks}")
++
+     if failures:
+         for msg in failures:
+             print(f"[FAIL] {msg}", file=sys.stderr)
+diff --git a/fg_lab/build_camera_turn_clips.py b/fg_lab/build_camera_turn_clips.py
+new file mode 100644
+index 0000000..634ec62
+--- /dev/null
++++ b/fg_lab/build_camera_turn_clips.py
+@@ -0,0 +1,191 @@
++#!/usr/bin/env python3
++"""Build deterministic lossless 60 fps synthetic camera-turn clips (Phase 1).
++
++Generates 3 clips exercising camera-turn stutter failure modes:
++  1. turn_yaw_fast      : fast horizontal yaw turn + perspective parallax + directional motion blur
++  2. turn_roll_parallax : combined camera roll/rotation + near/mid/far parallax layers + motion blur
++  3. turn_whip_hud      : rapid whip-pan camera turn with static HUD + strong motion blur (false scene-cut stress)
++
++Each clip has 13 lossless PNG frames at 60 fps (frame_0000.png .. frame_0012.png):
++  - Even frames (0, 2, 4, 6, 8, 10, 12) -> 30 fps real inputs fed to fg_headless_runner
++  - Odd frames  (1, 3, 5, 7, 9, 11)     -> 60 fps ground-truth midpoints for turn_judder & quality scoring
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import math
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++
++def _apply_directional_blur(img: np.ndarray, vx: float, vy: float, taps: int = 5) -> np.ndarray:
++    """Simple directional camera motion blur along (vx, vy) in pixels."""
++    mag = math.hypot(vx, vy)
++    if mag < 1.0:
++        return img
++    acc = np.zeros_like(img, dtype=np.float32)
++    h, w = img.shape[:2]
++    for k in range(taps):
++        t = (k / (taps - 1) - 0.5) * 0.45  # shutter angle ~162 deg
++        M = np.array([[1.0, 0.0, t * vx], [0.0, 1.0, t * vy]], dtype=np.float32)
++        shifted = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
++        acc += shifted.astype(np.float32)
++    return np.clip(acc / float(taps), 0, 255).astype(np.uint8)
++
++
++def _render_world(w: int, h: int, pan_x: float, pan_y: float, roll_deg: float, rng: np.random.Generator) -> np.ndarray:
++    """Render 3 parallax depth layers (far sky/buildings, mid props, near pillars) with camera pan+roll."""
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++
++    # Far layer (0.5x parallax)
++    fx = (x - 0.5 * pan_x) % w
++    fy = (y - 0.5 * pan_y) % h
++    far = np.zeros((h, w, 3), dtype=np.float32)
++    far[:, :, 0] = 55.0 + 35.0 * np.sin(fx * 0.05) + 20.0 * np.cos(fy * 0.04)
++    far[:, :, 1] = 75.0 + 35.0 * np.cos(fx * 0.04 + fy * 0.03)
++    far[:, :, 2] = 95.0 + 30.0 * np.sin((fx + fy) * 0.045)
++    # Distant building grid
++    grid = (((fx // 48) % 2) * ((fy // 36) % 2)) * 40.0
++    far += grid[:, :, None]
++    out = np.clip(far, 0, 255).astype(np.uint8)
++
++    # Mid layer (1.0x parallax): textured crates/signs
++    for bi in range(4):
++        bx = int((bi * 180 + pan_x) % (w + 100)) - 50
++        by = int(110 + (bi % 2) * 75 + pan_y * 0.8) % (h - 70)
++        cv2.rectangle(out, (bx, by), (bx + 68, by + 58), (45 + bi * 35, 165 - bi * 20, 210 - bi * 30), -1)
++        cv2.rectangle(out, (bx + 8, by + 8), (bx + 60, by + 50), (235, 235, 240), 2)
++
++    # Near layer (1.6x parallax): foreground columns creating strong parallax occlusion
++    for ni in range(2):
++        nx = int((ni * 340 + 1.6 * pan_x) % (w + 80)) - 40
++        cv2.rectangle(out, (nx, 20), (nx + 36, h - 20), (30, 40, 190), -1)
++        cv2.rectangle(out, (nx + 10, 20), (nx + 26, h - 20), (220, 230, 245), -1)
++
++    if abs(roll_deg) > 1e-3:
++        M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), roll_deg, 1.0)
++        out = cv2.warpAffine(out, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
++
++    noisy = np.clip(out.astype(np.float32) + rng.normal(0.0, 2.5, out.shape), 0, 255).astype(np.uint8)
++    return noisy
++
++
++def _make_yaw_fast(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    rng = np.random.default_rng(701)
++    frames = []
++    vx = 20.0  # 20 px/60Hz frame = 40 px per 30fps step (fast mouse/stick turn)
++    for fi in range(n_frames):
++        im = _render_world(w, h, pan_x=fi * vx, pan_y=0.0, roll_deg=0.0, rng=rng)
++        im = _apply_directional_blur(im, vx, 0.0)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), im)
++        frames.append(p.name)
++    return {
++        "clip_id": "turn_yaw_fast",
++        "game": "synthetic_camera_turn",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["camera-turn", "fast-pan"],
++        "hud_rects": [],
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def _make_roll_parallax(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    rng = np.random.default_rng(702)
++    frames = []
++    vx, vy, droll = 14.0, 4.0, 1.8
++    for fi in range(n_frames):
++        im = _render_world(w, h, pan_x=fi * vx, pan_y=fi * vy, roll_deg=(fi - n_frames * 0.5) * droll, rng=rng)
++        im = _apply_directional_blur(im, vx, vy)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), im)
++        frames.append(p.name)
++    return {
++        "clip_id": "turn_roll_parallax",
++        "game": "synthetic_camera_turn",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["camera-turn", "rotation-parallax"],
++        "hud_rects": [],
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def _make_whip_hud(clip_dir: Path, w: int, h: int, n_frames: int) -> dict:
++    clip_dir.mkdir(parents=True, exist_ok=True)
++    rng = np.random.default_rng(703)
++    frames = []
++    hud_rects = [[0.02, 0.03, 0.24, 0.14]]
++    vx = 28.0  # 56 px per 30fps step: whip-pan that stresses false scene-cut detection!
++    for fi in range(n_frames):
++        im = _render_world(w, h, pan_x=fi * vx, pan_y=math.sin(fi * 0.5) * 6.0, roll_deg=0.6 * fi, rng=rng)
++        im = _apply_directional_blur(im, vx, 0.0, taps=7)
++        # Overlay crisp static HUD
++        x0, y0 = int(0.02 * w), int(0.03 * h)
++        x1, y1 = int(0.26 * w), int(0.17 * h)
++        cv2.rectangle(im, (x0, y0), (x1, y1), (16, 16, 20), -1)
++        cv2.rectangle(im, (x0, y0), (x1, y1), (220, 220, 230), 2)
++        cv2.putText(im, "AMMO 30", (x0 + 8, y0 + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (245, 245, 245), 2)
++        p = clip_dir / f"frame_{fi:04d}.png"
++        cv2.imwrite(str(p), im)
++        frames.append(p.name)
++    return {
++        "clip_id": "turn_whip_hud",
++        "game": "synthetic_camera_turn",
++        "split": "val",
++        "base_fps": 30.0,
++        "tags": ["camera-turn", "HUD"],
++        "hud_rects": hud_rects,
++        "frames_dir": clip_dir.name,
++        "frames": frames,
++        "license": "CC0-synthetic",
++    }
++
++
++def build_camera_turn_dataset(out_dir: Path, w: int = 640, h: int = 360, n_frames: int = 13) -> Path:
++    if n_frames < 5 or n_frames % 2 == 0:
++        raise ValueError("n_frames must be an odd integer >= 5")
++    out_dir.mkdir(parents=True, exist_ok=True)
++    clips = [
++        _make_yaw_fast(out_dir / "turn_yaw_fast", w, h, n_frames),
++        _make_roll_parallax(out_dir / "turn_roll_parallax", w, h, n_frames),
++        _make_whip_hud(out_dir / "turn_whip_hud", w, h, n_frames),
++    ]
++    manifest = {
++        "dataset": "fg_lab_camera_turn_smoke",
++        "fps_source": 60.0,
++        "fps_input": 30.0,
++        "width": w,
++        "height": h,
++        "clips": clips,
++    }
++    mpath = out_dir / "manifest.json"
++    mpath.write_text(json.dumps(manifest, indent=2) + "\n")
++    return mpath
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description="Build synthetic 60 fps camera-turn clips (rotation + parallax + motion blur)")
++    ap.add_argument("--out-dir", default="fg_lab/camera_turn_smoke")
++    ap.add_argument("--width", type=int, default=640)
++    ap.add_argument("--height", type=int, default=360)
++    ap.add_argument("--frames", type=int, default=13)
++    args = ap.parse_args()
++    mpath = build_camera_turn_dataset(Path(args.out_dir), args.width, args.height, args.frames)
++    print(f"[OK] Built camera-turn dataset manifest: {mpath}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/fg_lab/eval_symptoms.py b/fg_lab/eval_symptoms.py
+index 3a77f86..38ea172 100644
+--- a/fg_lab/eval_symptoms.py
++++ b/fg_lab/eval_symptoms.py
+@@ -43,6 +43,12 @@ SUMMARY_COLS = [
+     "hud_jitter_p95",
+     "psnr_db",
+     "ssim",
++    "turn_judder_px",
++    "turn_step_alternation",
++    "scene_cut_rate",
++    "fallback_frac",
++    "mean_conf",
++    "flow_mag_p95",
+     "gpu_total_ms_measured",
+     "added_latency_low_lat_ms_estimate",
+ ]
+@@ -74,10 +80,10 @@ def _run_method_on_clip(
+     params_path: str | None,
+     runner_args: list[str],
+     work_dir: Path,
+-) -> tuple[list[np.ndarray], list[np.ndarray | None], float, str]:
++) -> tuple[list[np.ndarray], list[np.ndarray | None], float, str, dict[str, float]]:
+     n_pairs = len(real_paths) - 1
+     if method == "duplicate":
+-        return [real_imgs[i + 1].copy() for i in range(n_pairs)], [None] * n_pairs, 0.0, "CPU-baseline"
++        return [real_imgs[i + 1].copy() for i in range(n_pairs)], [None] * n_pairs, 0.0, "CPU-baseline", {}
+     if method == "blend":
+         gens = [
+             np.clip(
+@@ -87,7 +93,7 @@ def _run_method_on_clip(
+             ).astype(np.uint8)
+             for i in range(n_pairs)
+         ]
+-        return gens, [None] * n_pairs, 0.0, "CPU-baseline"
++        return gens, [None] * n_pairs, 0.0, "CPU-baseline", {}
+ 
+     out_dir = work_dir / "out"
+     out_dir.mkdir(parents=True, exist_ok=True)
+@@ -114,6 +120,7 @@ def _run_method_on_clip(
+     gens: list[np.ndarray] = []
+     occls: list[np.ndarray | None] = []
+     gpu_ms_list: list[float] = []
++    flow_stat_rows: list[dict[str, Any]] = []
+     device_name = "unknown"
+ 
+     for idx in range(n_pairs):
+@@ -131,9 +138,19 @@ def _run_method_on_clip(
+             meta = json.loads(jp.read_text())
+             device_name = meta.get("device", device_name)
+             gpu_ms_list.append(float(meta.get("pass_ms", {}).get("total", 0.0)))
++            if "flow_stats" in meta:
++                flow_stat_rows.append(meta["flow_stats"])
+ 
+     gpu_avg = float(np.mean(gpu_ms_list)) if gpu_ms_list else 0.0
+-    return gens, occls, gpu_avg, device_name
++    fdiag: dict[str, float] = {}
++    if flow_stat_rows:
++        fdiag = {
++            "scene_cut_rate": float(np.mean([1.0 if r.get("scene_cut") else 0.0 for r in flow_stat_rows])),
++            "fallback_frac": float(np.mean([float(r.get("fallback_frac", 0.0)) for r in flow_stat_rows])),
++            "mean_conf": float(np.mean([float(r.get("mean_conf", 0.0)) for r in flow_stat_rows])),
++            "flow_mag_p95": float(np.mean([float(r.get("flow_mag_p95", 0.0)) for r in flow_stat_rows])),
++        }
++    return gens, occls, gpu_avg, device_name, fdiag
+ 
+ 
+ def evaluate_manifest(
+@@ -176,7 +193,7 @@ def evaluate_manifest(
+                 if any(im is None for im in real_imgs):
+                     raise RuntimeError(f"Failed to read input frames for clip {cid}")
+ 
+-                gens, occls, gpu_ms, dev = _run_method_on_clip(
++                gens, occls, gpu_ms, dev, fdiag = _run_method_on_clip(
+                     method,
+                     runner,
+                     real_paths,
+@@ -201,6 +218,7 @@ def evaluate_manifest(
+                     "tags": clip.get("tags", []),
+                     "device": dev,
+                     **res["summary"],
++                    **fdiag,
+                 }
+                 clip_rows.append(row)
+                 for tag in clip.get("tags", ["untagged"]):
+@@ -248,15 +266,15 @@ def write_outputs(report: dict[str, Any], out_dir: Path, compare_path: Path | No
+         lines.append(f"## Method: `{method}` (Device: `{mdata['device']}`)")
+         lines.append("")
+         lines.append(
+-            "| Tag | Sharp Ratio | Grain Ratio | Ghost Err | Halo Err | Pulse Sharp | Pulse Noise | Pulse Luma | HUD MAE | HUD p95 | PSNR (dB) | GPU ms | Est. Lat (ms) |"
++            "| Tag | Sharp Ratio | Grain Ratio | Ghost Err | Halo Err | Turn Judder (px) | Step Alt | Fallback | Mean Conf | Flow p95 | HUD MAE | PSNR (dB) | GPU ms |"
+         )
+         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+         for tag, v in list(mdata["per_tag"].items()) + [("OVERALL", mdata["overall"])]:
+             lines.append(
+                 f"| {tag} | {_fmt(v['sharpness_ratio'])} | {_fmt(v['grain_ratio'])} | {_fmt(v['ghost_energy'], 2)} | "
+-                f"{_fmt(v['halo_error'], 2)} | {_fmt(v['pulse_sharpness_rel'])} | {_fmt(v['pulse_noise_rel'])} | "
+-                f"{_fmt(v['pulse_brightness_luma'], 2)} | {_fmt(v['hud_mae'], 2)} | {_fmt(v['hud_jitter_p95'], 2)} | "
+-                f"{_fmt(v['psnr_db'], 2)} | {_fmt(v['gpu_total_ms_measured'], 3)} | {_fmt(v['added_latency_low_lat_ms_estimate'], 2)} |"
++                f"{_fmt(v['halo_error'], 2)} | {_fmt(v['turn_judder_px'], 2)} | {_fmt(v['turn_step_alternation'])} | "
++                f"{_fmt(v['fallback_frac'])} | {_fmt(v['mean_conf'])} | {_fmt(v['flow_mag_p95'], 1)} | "
++                f"{_fmt(v['hud_mae'], 2)} | {_fmt(v['psnr_db'], 2)} | {_fmt(v['gpu_total_ms_measured'], 3)} |"
+             )
+         lines.append("")
+ 
+diff --git a/fg_lab/fg_headless_runner.cpp b/fg_lab/fg_headless_runner.cpp
+index 9cb5209..310cd4a 100644
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -38,6 +38,7 @@
+ #include "cs_framegen_fp16.h"
+ #include "shaders/descriptor_set_constants.h"
+ #include "fg_params.hpp"
++#include "fg_telemetry.hpp"
+ 
+ #define VK_CHECK(expr) do { \
+     VkResult _r = (expr); \
+@@ -498,11 +499,9 @@ int main(int argc, char **argv)
+                 barrierImg(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                 VkBufferImageCopy regOut{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { W, H, 1 } };
+                 vkCmdCopyImageToBuffer(cmd, imgOut.image, VK_IMAGE_LAYOUT_GENERAL, stgOut.buf, 1, &regOut);
+-                if (dumpPrefix) {
+-                    barrierImg(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-                    VkBufferImageCopy regFlow{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { fW, fH, 1 } };
+-                    vkCmdCopyImageToBuffer(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, stgFlow.buf, 1, &regFlow);
+-                }
++                barrierImg(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++                VkBufferImageCopy regFlow{ 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, {0,0,0}, { fW, fH, 1 } };
++                vkCmdCopyImageToBuffer(cmd, imgFlow[dstFlowIdx].image, VK_IMAGE_LAYOUT_GENERAL, stgFlow.buf, 1, &regFlow);
+             }
+             submitCmd();
+         }
+@@ -531,11 +530,14 @@ int main(int argc, char **argv)
+             writeNpyFloat16RGBA(npyBuf, fH, fW, stgFlow.mapped, size_t(flowBytes));
+         }
+ 
+-        char jsonLine[1024];
++        const FgFlowFrameStats_t fst = ComputeFgFlowStatsFromRgba16f(
++            reinterpret_cast<const uint16_t *>(stgFlow.mapped), size_t(fW) * size_t(fH), 0.25f, fgParams.occl_safe_occl_thresh);
++        char jsonLine[1536];
+         snprintf(jsonLine, sizeof(jsonLine),
+-            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f}}",
++            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f},\"flow_stats\":{\"scene_cut\":%s,\"fallback_frac\":%.4f,\"mean_conf\":%.4f,\"flow_mag_p50\":%.3f,\"flow_mag_p95\":%.3f,\"flow_mag_p99\":%.3f}}",
+             fi - 1, devProps.deviceName, W, H, alpha, mode, flowDiv, (fi > 1) ? "true" : "false", bFp16 ? "true" : "false",
+-            currPyrMs, flowMs, warpMs, currPyrMs + flowMs + warpMs);
++            currPyrMs, flowMs, warpMs, currPyrMs + flowMs + warpMs,
++            fst.scene_cut_triggered ? "true" : "false", fst.fallback_frac, fst.mean_conf, fst.flow_mag_p50, fst.flow_mag_p95, fst.flow_mag_p99);
+         printf("%s\n", jsonLine);
+         if (outDir) {
+             char jpath[512];
+diff --git a/fg_lab/symptom_metrics.py b/fg_lab/symptom_metrics.py
+index 1982f10..5236afa 100644
+--- a/fg_lab/symptom_metrics.py
++++ b/fg_lab/symptom_metrics.py
+@@ -395,6 +395,81 @@ def latency_estimate_ms(base_fps: float, gpu_total_ms: float) -> dict[str, Any]:
+     }
+ 
+ 
++
++def _median_dis_step(a_bgr: np.ndarray, b_bgr: np.ndarray) -> tuple[float, float]:
++    """Fast median optical-flow displacement (dx, dy) in pixels between two consecutive frames."""
++    ya = np.clip(rgb_to_luma(to_rgb_f32(a_bgr)), 0, 255).astype(np.uint8)
++    yb = np.clip(rgb_to_luma(to_rgb_f32(b_bgr)), 0, 255).astype(np.uint8)
++    h, w = ya.shape
++    scale = 1.0
++    if w > 320:
++        scale = w / 320.0
++        ya = cv2.resize(ya, (320, max(16, int(round(h / scale)))), interpolation=cv2.INTER_AREA)
++        yb = cv2.resize(yb, (320, max(16, int(round(h / scale)))), interpolation=cv2.INTER_AREA)
++    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
++    flow = dis.calc(ya, yb, None)
++    dx = float(np.median(flow[:, :, 0])) * scale
++    dy = float(np.median(flow[:, :, 1])) * scale
++    return (dx, dy)
++
++
++def turn_judder(
++    real_frames: Sequence[np.ndarray],
++    gen_frames: Sequence[np.ndarray],
++    gt_frames: Sequence[np.ndarray] | None = None,
++) -> dict[str, float]:
++    """Measure smoothness of generated camera-turn motion vs ground truth (lower is smoother).
++
++    Constructs the 60 Hz display stream [R0, G0, R1, G1, ..., Rn] and computes:
++      - turn_step_alternation: 0..1 reference-free judder (0 = even 50/50 motion split; 1 = duplicate/skip stutter).
++      - turn_judder_px       : mean |v_disp - v_gt| in px/frame across all 60 Hz steps (when gt_frames given).
++      - turn_judder_ratio    : turn_judder_px / (mean |v_gt| + eps).
++    """
++    n = len(gen_frames)
++    if len(real_frames) != n + 1 or n == 0:
++        raise ValueError("turn_judder expects len(real_frames) == len(gen_frames) + 1")
++
++    disp_stream: list[np.ndarray] = []
++    for i in range(n):
++        disp_stream.append(real_frames[i])
++        disp_stream.append(gen_frames[i])
++    disp_stream.append(real_frames[-1])
++
++    v_disp = [_median_dis_step(disp_stream[k], disp_stream[k + 1]) for k in range(len(disp_stream) - 1)]
++
++    # Reference-free 30 Hz step-size alternation across each (R_i -> G_i, G_i -> R_{i+1}) pair
++    alts = []
++    for i in range(n):
++        m1 = math.hypot(*v_disp[2 * i])
++        m2 = math.hypot(*v_disp[2 * i + 1])
++        denom = m1 + m2
++        if denom > 0.25:
++            alts.append(abs(m1 - m2) / denom)
++    step_alt = float(np.mean(alts)) if alts else 0.0
++
++    out: dict[str, float] = {
++        "turn_step_alternation": step_alt,
++        "turn_judder_px": float("nan"),
++        "turn_judder_ratio": float("nan"),
++    }
++
++    if gt_frames is not None and len(gt_frames) == n:
++        gt_stream: list[np.ndarray] = []
++        for i in range(n):
++            gt_stream.append(real_frames[i])
++            gt_stream.append(gt_frames[i])
++        gt_stream.append(real_frames[-1])
++        v_gt = [_median_dis_step(gt_stream[k], gt_stream[k + 1]) for k in range(len(gt_stream) - 1)]
++        errs = [math.hypot(vd[0] - vg[0], vd[1] - vg[1]) for vd, vg in zip(v_disp, v_gt)]
++        gt_mags = [math.hypot(vg[0], vg[1]) for vg in v_gt]
++        j_px = float(np.mean(errs))
++        mean_gt = float(np.mean(gt_mags))
++        out["turn_judder_px"] = j_px
++        out["turn_judder_ratio"] = float(j_px / max(mean_gt, 1e-3))
++
++    return out
++
++
+ def evaluate_sequence_symptoms(
+     real_frames: Sequence[np.ndarray],
+     gen_frames: Sequence[np.ndarray],
+@@ -441,5 +516,6 @@ def evaluate_sequence_symptoms(
+         "ssim": mean_key("ssim"),
+     }
+     summary.update(temporal_pulsing(real_frames, gen_frames))
++    summary.update(turn_judder(real_frames, gen_frames, gt_frames))
+     summary.update(latency_estimate_ms(base_fps, gpu_total_ms))
+     return {"summary": summary, "per_frame": per_frame}
+diff --git a/fg_lab/test_camera_turn_metrics.py b/fg_lab/test_camera_turn_metrics.py
+new file mode 100644
+index 0000000..c83eca1
+--- /dev/null
++++ b/fg_lab/test_camera_turn_metrics.py
+@@ -0,0 +1,117 @@
++#!/usr/bin/env python3
++"""Unit tests for Camera-Turn Phase 1 (turn_judder metric, camera-turn clips, and skipped-vblank threshold)."""
++
++from __future__ import annotations
++
++import json
++import subprocess
++import tempfile
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++from build_camera_turn_clips import build_camera_turn_dataset
++from eval_symptoms import evaluate_manifest, write_outputs
++from symptom_metrics import turn_judder
++
++
++def _pan_frame(w: int, h: int, shift_x: float) -> np.ndarray:
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    tx = 2.0 * np.pi * (x - shift_x) / w
++    ty = 2.0 * np.pi * y / h
++    img = np.zeros((h, w, 3), dtype=np.float32)
++    img[:, :, 0] = 80 + 55 * np.sin(10.0 * tx) * np.cos(8.0 * ty)
++    img[:, :, 1] = 100 + 55 * np.cos(8.0 * tx + 6.0 * ty)
++    img[:, :, 2] = 120 + 50 * np.sin(12.0 * tx - 6.0 * ty)
++    return np.clip(img, 0, 255).astype(np.uint8)
++
++
++def test_turn_judder_smooth_vs_duplicate() -> None:
++    # 60 fps pan at 8 px/frame -> even frames = 0, 16, 32, 48; odd GT = 8, 24, 40
++    all_f = [_pan_frame(320, 180, i * 8.0) for i in range(7)]
++    real = all_f[0::2]
++    gt = all_f[1::2]
++    dup = [real[i + 1].copy() for i in range(len(gt))]
++
++    j_gt = turn_judder(real, gt, gt)
++    j_dup = turn_judder(real, dup, gt)
++    assert j_gt["turn_judder_px"] < 0.01 and j_gt["turn_step_alternation"] < 0.10, j_gt
++    assert j_dup["turn_judder_px"] > 5.0 and j_dup["turn_step_alternation"] > 0.85, j_dup
++    print(
++        f"[PASS] turn_judder: smooth(px={j_gt['turn_judder_px']:.3f}, alt={j_gt['turn_step_alternation']:.3f}) "
++        f"vs dup(px={j_dup['turn_judder_px']:.2f}, alt={j_dup['turn_step_alternation']:.3f})"
++    )
++
++
++def test_camera_turn_smoke_pipeline() -> None:
++    with tempfile.TemporaryDirectory(prefix="fg_ct_unit_") as td:
++        tdir = Path(td)
++        mpath = build_camera_turn_dataset(tdir / "ct", w=320, h=180, n_frames=7)
++        rep = evaluate_manifest(mpath, runner="unused", methods=["duplicate", "blend"], params_path=None, runner_args=[], label="ct_unit")
++        out_dir = tdir / "out"
++        write_outputs(rep, out_dir)
++        assert "camera-turn" in rep["methods"]["duplicate"]["per_tag"]
++        assert rep["methods"]["duplicate"]["per_tag"]["camera-turn"]["turn_step_alternation"] > 0.70
++        assert (out_dir / "symptoms_report.md").exists()
++    print("[PASS] camera-turn smoke dataset + eval_symptoms.py turn_judder reporting")
++
++
++def test_skipped_vblank_threshold() -> None:
++    with tempfile.TemporaryDirectory(prefix="fg_sk_unit_") as td:
++        jp = Path(td) / "stats.json"
++        jp.write_text(json.dumps({
++            "force_vsync": True,
++            "backend": "drm",
++            "elapsed_sec": 600.0,
++            "frametime_source": "actual_present_timestamp",
++            "total_flips": 1000,
++            "flips_off_vblank": 0,
++            "flips_async_submitted": 0,
++            "synthetic_skipped": 3,
++            "synthetic_duplicated": 1,
++            "hardware_reality": {
++                "drm_seq_delta_ne_1": 15,
++                "drm_seq_delta_0": 0,
++                "drm_seq_delta_gt_1": 15,
++                "wl_feedback_no_vsync": 0,
++                "present_skipped_vblanks": 15,
++                "skipped_vblanks": 15,
++                "skipped_vblank_pct": 1.5,
++            },
++            "flow_diagnostics": {
++                "samples": 500,
++                "scene_cut_triggers": 2,
++                "mean_fallback_frac": 0.12,
++                "mean_conf": 0.78,
++                "flow_mag_p50": 4.2,
++                "flow_mag_p95": 18.5,
++                "flow_mag_p99": 27.1,
++            },
++            "present_frametime_ms": {"samples": 999, "mean": 16.7, "stdev": 0.4, "p99": 17.5, "pct_off_target_gt_2ms": 0.2},
++        }))
++
++        r_fail = subprocess.run(
++            ["python3", "-B", "fg_lab/analyze_track_a_tearing.py", "--stats-json", str(jp), "--max-skipped-vblank-pct", "1.0", "--assert-zero-off-vblank"],
++            capture_output=True, text=True,
++        )
++        assert r_fail.returncode != 0 and "skipped_vblank_pct=1.500%" in r_fail.stderr and "[PASS]" not in r_fail.stdout, (r_fail.returncode, r_fail.stderr)
++
++        r_ok = subprocess.run(
++            ["python3", "-B", "fg_lab/analyze_track_a_tearing.py", "--stats-json", str(jp), "--max-skipped-vblank-pct", "2.0", "--assert-zero-off-vblank"],
++            capture_output=True, text=True,
++        )
++        assert r_ok.returncode == 0 and "[PASS]" in r_ok.stdout and "[FLOW DIAGNOSTICS]" in r_ok.stdout, (r_ok.returncode, r_ok.stdout, r_ok.stderr)
++    print("[PASS] analyze_track_a_tearing.py skipped-vblank threshold + flow_diagnostics display")
++
++
++def main() -> int:
++    test_turn_judder_smooth_vs_duplicate()
++    test_camera_turn_smoke_pipeline()
++    test_skipped_vblank_threshold()
++    print("[ALL PASS] Camera-Turn Phase 1 unit suite complete.")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/fg_telemetry.hpp b/src/fg_telemetry.hpp
+index 941d6f4..9ae9030 100644
+--- a/src/fg_telemetry.hpp
++++ b/src/fg_telemetry.hpp
+@@ -9,9 +9,110 @@
+ #include <string>
+ #include <vector>
+ 
+-// Live flip-timing, hardware-reality present feedback, and per-pass GPU ms telemetry
+-// for --frame-gen-stats-json (Track A.2). Thread-safe across steamcompmgr, DRM flip handler,
+-// Wayland presentation feedback, and Vulkan GPU timing drain.
++// Shared per-frame optical-flow diagnostic stats (computed from RGBA16F flow_conf_occl texture
++// in BOTH production Gamescope async readback and fg_headless_runner).
++struct FgFlowFrameStats_t
++{
++    bool  valid = false;
++    bool  scene_cut_triggered = false;
++    float fallback_frac = 0.0f;
++    float mean_conf = 0.0f;
++    float flow_mag_p50 = 0.0f;
++    float flow_mag_p95 = 0.0f;
++    float flow_mag_p99 = 0.0f;
++};
++
++inline float FgHalfToFloat( uint16_t h )
++{
++    const uint32_t sign = uint32_t( h & 0x8000u ) << 16;
++    const uint32_t exp  = ( h >> 10 ) & 0x1Fu;
++    const uint32_t mant = h & 0x03FFu;
++    uint32_t bits = 0;
++    if ( exp == 0u )
++    {
++        if ( mant == 0u )
++            bits = sign;
++        else
++        {
++            uint32_t m = mant;
++            int e = -14;
++            while ( ( m & 0x0400u ) == 0u ) { m <<= 1; e--; }
++            m &= 0x03FFu;
++            bits = sign | ( uint32_t( e + 127 ) << 23 ) | ( m << 13 );
++        }
++    }
++    else if ( exp == 31u )
++    {
++        bits = sign | 0x7F800000u | ( mant << 13 );
++    }
++    else
++    {
++        bits = sign | ( ( exp + 112u ) << 23 ) | ( mant << 13 );
++    }
++    float f = 0.0f;
++    std::memcpy( &f, &bits, sizeof( f ) );
++    return f;
++}
++
++// Computes mean confidence, flow-magnitude p50/p95/p99, fallback pixel fraction, and scene-cut flag
++// from a packed RGBA16F flow field (channels: flow_x, flow_y, conf, occl).
++inline FgFlowFrameStats_t ComputeFgFlowStatsFromRgba16f(
++    const uint16_t *pRgba16f,
++    size_t nPixels,
++    float flConfFallbackThresh = 0.25f,
++    float flOcclFallbackThresh = 0.45f )
++{
++    FgFlowFrameStats_t out{};
++    if ( !pRgba16f || nPixels == 0 )
++        return out;
++
++    // Stride to at most ~16384 sampled pixels so CPU cost stays < 0.05 ms on live 320x200 flow fields
++    const size_t stride = std::max<size_t>( 1u, nPixels / 16384u );
++    std::vector<float> mags;
++    mags.reserve( nPixels / stride + 1u );
++
++    double confSum = 0.0;
++    size_t fallbackCount = 0;
++    size_t sampled = 0;
++
++    for ( size_t i = 0; i < nPixels; i += stride )
++    {
++        const uint16_t *px = pRgba16f + i * 4u;
++        const float fx   = FgHalfToFloat( px[0] );
++        const float fy   = FgHalfToFloat( px[1] );
++        const float conf = std::clamp( FgHalfToFloat( px[2] ), 0.0f, 1.0f );
++        const float occl = std::clamp( FgHalfToFloat( px[3] ), 0.0f, 1.0f );
++        const float mag  = ( std::isfinite( fx ) && std::isfinite( fy ) ) ? std::hypot( fx, fy ) : 0.0f;
++
++        mags.push_back( mag );
++        confSum += double( conf );
++        if ( conf < flConfFallbackThresh || occl > flOcclFallbackThresh )
++            fallbackCount++;
++        sampled++;
++    }
++
++    if ( sampled == 0 )
++        return out;
++
++    std::sort( mags.begin(), mags.end() );
++    auto pct = [&]( double q ) -> float {
++        const size_t idx = std::min( mags.size() - 1u, size_t( q * double( mags.size() - 1u ) ) );
++        return mags[idx];
++    };
++
++    out.valid = true;
++    out.mean_conf = float( confSum / double( sampled ) );
++    out.fallback_frac = float( double( fallbackCount ) / double( sampled ) );
++    out.flow_mag_p50 = pct( 0.50 );
++    out.flow_mag_p95 = pct( 0.95 );
++    out.flow_mag_p99 = pct( 0.99 );
++    // Scene-cut heuristic on flow field: widespread fallback (>85% pixels) or near-zero mean confidence (<0.08)
++    out.scene_cut_triggered = ( out.fallback_frac > 0.85f ) || ( out.mean_conf < 0.08f );
++    return out;
++}
++
++// Live flip-timing, hardware-reality present feedback, camera-turn flow diagnostics, and per-pass GPU ms telemetry
++// for --frame-gen-stats-json (Track A.2 + Camera-Turn Phase 1).
+ class CFgTelemetryTracker
+ {
+ public:
+@@ -35,7 +136,6 @@ public:
+             m_flTargetFrameMs = 1000.0 / flRefreshHz;
+     }
+ 
+-    // Called from steamcompmgr paint loop on every FrameGen flip submission.
+     void RecordFlip(
+         uint64_t ulNowNs,
+         bool bSynthetic,
+@@ -92,7 +192,35 @@ public:
+             FlushJson( pszStatsJsonPath, bForceVsync, pszBackendName, bSessionBased );
+     }
+ 
+-    // Track A.2 Reality Hook #1: Kernel DRM page_flip_handler (actual CRTC sequence & timestamp).
++    void RecordSyntheticOutcome( uint64_t uSkippedDelta, uint64_t uDuplicatedDelta )
++    {
++        std::scoped_lock lock( m_mutex );
++        m_uSyntheticSkipped += uSkippedDelta;
++        m_uSyntheticDuplicated += uDuplicatedDelta;
++    }
++
++    void RecordFlowStats( const FgFlowFrameStats_t &st )
++    {
++        if ( !st.valid )
++            return;
++        std::scoped_lock lock( m_mutex );
++        m_lastFlowStats = st;
++        m_uFlowDiagSamples++;
++        if ( st.scene_cut_triggered )
++            m_uSceneCutTriggers++;
++        m_flFallbackFracSum += double( st.fallback_frac );
++        m_flMeanConfSum     += double( st.mean_conf );
++        m_flFlowMagP50Sum   += double( st.flow_mag_p50 );
++        m_flFlowMagP95Sum   += double( st.flow_mag_p95 );
++        m_flFlowMagP99Sum   += double( st.flow_mag_p99 );
++    }
++
++    FgFlowFrameStats_t LastFlowStats() const
++    {
++        std::scoped_lock lock( m_mutex );
++        return m_lastFlowStats;
++    }
++
+     void RecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs )
+     {
+         std::scoped_lock lock( m_mutex );
+@@ -104,9 +232,9 @@ public:
+             {
+                 m_uDrmSeqDeltaNe1++;
+                 if ( uDelta == 0u )
+-                    m_uDrmSeqDelta0++;     // True async / double-flip within same vblank
++                    m_uDrmSeqDelta0++;
+                 else
+-                    m_uDrmSeqDeltaGt1++;   // Skipped vblank(s)
++                    m_uDrmSeqDeltaGt1++;
+             }
+         }
+         m_uPrevDrmSeq = uSequence;
+@@ -114,8 +242,6 @@ public:
+         RecordActualPresentTimeLocked( ulPresentTimeNs );
+     }
+ 
+-    // Track A.2 Reality Hook #2: Wayland wp_presentation_feedback.presented (actual compositor flags & timestamp).
+-    // WP_PRESENTATION_FEEDBACK_KIND_VSYNC == 0x1u per presentation-time protocol spec.
+     void RecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags )
+     {
+         std::scoped_lock lock( m_mutex );
+@@ -126,7 +252,6 @@ public:
+         RecordActualPresentTimeLocked( ulPresentTimeNs );
+     }
+ 
+-    // Track A.2 Per-Pass GPU Timestamps (negative value = pass not measured in this call).
+     void RecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs )
+     {
+         std::scoped_lock lock( m_mutex );
+@@ -185,12 +310,16 @@ public:
+         const DistStats_t gpuWarp      = ComputeDist( m_vGpuWarpMs, 0 );
+         const DistStats_t gpuTotal     = ComputeDist( m_vGpuTotalMs, 0 );
+ 
+-        // Primary frametime_ms prefers actual present-time jitter when hardware/compositor feedback exists
+         const DistStats_t &primaryFt = ( presentStats.samples > 0 ) ? presentStats : cpuStats;
+         const char *pszFtSource = ( presentStats.samples > 0 ) ? "actual_present_timestamp" : "cpu_submit_fallback";
+ 
++        const uint64_t uSkippedVblanks = ( m_uDrmPageFlipEvents > 0 ) ? m_uDrmSeqDeltaGt1 : m_uPresentSkippedVblanks;
++        const uint64_t uSkippedDenom   = ( m_uDrmPageFlipEvents > 0 ) ? m_uDrmPageFlipEvents : std::max<uint64_t>( 1u, presentStats.samples );
++        const double flSkippedPct      = 100.0 * double( uSkippedVblanks ) / double( uSkippedDenom );
++
+         const double flElapsedSec = ( m_ulLastNs > m_ulStartNs ) ? double( m_ulLastNs - m_ulStartNs ) / 1e9 : 0.0;
+         const char *pszBe = ( pszBackendName && pszBackendName[0] ) ? pszBackendName : "unknown";
++        const double invFlowN = m_uFlowDiagSamples ? ( 1.0 / double( m_uFlowDiagSamples ) ) : 0.0;
+ 
+         auto writePass = [&]( const char *name, const DistStats_t &d, bool comma ) {
+             std::fprintf( f,
+@@ -226,6 +355,8 @@ public:
+             "  \"total_flips\": %llu,\n"
+             "  \"real_flips\": %llu,\n"
+             "  \"synthetic_flips\": %llu,\n"
++            "  \"synthetic_skipped\": %llu,\n"
++            "  \"synthetic_duplicated\": %llu,\n"
+             "  \"flips_off_vblank\": %llu,\n"
+             "  \"flips_async_requested\": %llu,\n"
+             "  \"flips_async_submitted\": %llu,\n"
+@@ -236,7 +367,19 @@ public:
+             "    \"drm_seq_delta_0\": %llu,\n"
+             "    \"drm_seq_delta_gt_1\": %llu,\n"
+             "    \"wl_presentation_events\": %llu,\n"
+-            "    \"wl_feedback_no_vsync\": %llu\n"
++            "    \"wl_feedback_no_vsync\": %llu,\n"
++            "    \"present_skipped_vblanks\": %llu,\n"
++            "    \"skipped_vblanks\": %llu,\n"
++            "    \"skipped_vblank_pct\": %.4f\n"
++            "  },\n"
++            "  \"flow_diagnostics\": {\n"
++            "    \"samples\": %llu,\n"
++            "    \"scene_cut_triggers\": %llu,\n"
++            "    \"mean_fallback_frac\": %.4f,\n"
++            "    \"mean_conf\": %.4f,\n"
++            "    \"flow_mag_p50\": %.3f,\n"
++            "    \"flow_mag_p95\": %.3f,\n"
++            "    \"flow_mag_p99\": %.3f\n"
+             "  },\n",
+             bForceVsync ? "true" : "false",
+             pszBe,
+@@ -247,6 +390,8 @@ public:
+             (unsigned long long)m_uTotalFlips,
+             (unsigned long long)m_uRealFlips,
+             (unsigned long long)m_uSyntheticFlips,
++            (unsigned long long)m_uSyntheticSkipped,
++            (unsigned long long)m_uSyntheticDuplicated,
+             (unsigned long long)m_uFlipsOffVblank,
+             (unsigned long long)m_uFlipsAsyncRequested,
+             (unsigned long long)m_uFlipsAsyncSubmitted,
+@@ -256,7 +401,17 @@ public:
+             (unsigned long long)m_uDrmSeqDelta0,
+             (unsigned long long)m_uDrmSeqDeltaGt1,
+             (unsigned long long)m_uWlPresentationEvents,
+-            (unsigned long long)m_uWlFeedbackNoVsync );
++            (unsigned long long)m_uWlFeedbackNoVsync,
++            (unsigned long long)m_uPresentSkippedVblanks,
++            (unsigned long long)uSkippedVblanks,
++            flSkippedPct,
++            (unsigned long long)m_uFlowDiagSamples,
++            (unsigned long long)m_uSceneCutTriggers,
++            m_flFallbackFracSum * invFlowN,
++            m_flMeanConfSum * invFlowN,
++            m_flFlowMagP50Sum * invFlowN,
++            m_flFlowMagP95Sum * invFlowN,
++            m_flFlowMagP99Sum * invFlowN );
+ 
+         writeFt( "frametime_ms", primaryFt, true );
+         writeFt( "present_frametime_ms", presentStats, true );
+@@ -289,6 +444,8 @@ private:
+             {
+                 if ( m_vPresentFtMs.size() < k_nMaxSamples )
+                     m_vPresentFtMs.push_back( flFtMs );
++                if ( flFtMs > m_flTargetFrameMs * 1.5 )
++                    m_uPresentSkippedVblanks++;
+                 if ( std::fabs( flFtMs - m_flTargetFrameMs ) > 2.0 )
+                     m_uPresentOffTargetGt2Ms++;
+             }
+@@ -346,6 +503,8 @@ private:
+     uint64_t m_uTotalFlips = 0;
+     uint64_t m_uRealFlips = 0;
+     uint64_t m_uSyntheticFlips = 0;
++    uint64_t m_uSyntheticSkipped = 0;
++    uint64_t m_uSyntheticDuplicated = 0;
+     uint64_t m_uFlipsOffVblank = 0;
+     uint64_t m_uFlipsAsyncRequested = 0;
+     uint64_t m_uFlipsAsyncSubmitted = 0;
+@@ -353,7 +512,6 @@ private:
+     uint64_t m_uCpuOffTargetGt2Ms = 0;
+     uint64_t m_uPresentOffTargetGt2Ms = 0;
+ 
+-    // Hardware reality counters
+     uint64_t m_uDrmPageFlipEvents = 0;
+     uint64_t m_uDrmSeqDeltaNe1 = 0;
+     uint64_t m_uDrmSeqDelta0 = 0;
+@@ -363,6 +521,17 @@ private:
+ 
+     uint64_t m_uWlPresentationEvents = 0;
+     uint64_t m_uWlFeedbackNoVsync = 0;
++    uint64_t m_uPresentSkippedVblanks = 0;
++
++    // Camera-turn flow diagnostics
++    FgFlowFrameStats_t m_lastFlowStats{};
++    uint64_t m_uFlowDiagSamples = 0;
++    uint64_t m_uSceneCutTriggers = 0;
++    double m_flFallbackFracSum = 0.0;
++    double m_flMeanConfSum = 0.0;
++    double m_flFlowMagP50Sum = 0.0;
++    double m_flFlowMagP95Sum = 0.0;
++    double m_flFlowMagP99Sum = 0.0;
+ 
+     double m_flLastLumaMs = 0.0;
+     double m_flLastPyramidMs = 0.0;
+diff --git a/src/main.hpp b/src/main.hpp
+index cb79ce7..92944f5 100644
+--- a/src/main.hpp
++++ b/src/main.hpp
+@@ -230,7 +230,9 @@ extern std::atomic<float> g_flLastFrameGenFlowMs;
+ extern std::atomic<float> g_flLastFrameGenWarpMs;
+ void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs );
+ void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags );
++struct FgFlowFrameStats_t;
+ void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs );
++void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st );
+ extern FgTunableParams_t g_fgParams;
+ 
+ void gamescope_cycle_framegen_mode();
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index a515d60..d5464f1 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -33,6 +33,7 @@
+ #include "wlr_end.hpp"
+ 
+ #include "rendervulkan.hpp"
++#include "fg_telemetry.hpp"
+ #include "main.hpp"
+ #include "steamcompmgr.hpp"
+ #include "log.hpp"
+@@ -4781,6 +4782,125 @@ namespace
+ 		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_FgPrepTiming.pool, uSlot * 4 + uIdx );
+ 	}
+ 
++	// Phase 1 zero-stall async RGBA16F flow readback (active ONLY when --frame-gen-csv or --frame-gen-stats-json is set).
++	struct FgFlowReadback_t
++	{
++		static constexpr uint32_t k_uSlots = 2;
++		struct Slot_t
++		{
++			VkBuffer buf = VK_NULL_HANDLE;
++			VkDeviceMemory mem = VK_NULL_HANDLE;
++			void *mapped = nullptr;
++			VkDeviceSize size = 0;
++			uint32_t w = 0, h = 0;
++			uint64_t ulSeqNo = 0;
++			bool bInFlight = false;
++		};
++		Slot_t slots[ k_uSlots ]{};
++		uint32_t uNext = 0;
++	};
++	FgFlowReadback_t g_FgFlowReadback;
++
++	void FgFlowReadbackDrain()
++	{
++		const uint64_t ulCompleted = g_device.completedSeqNo();
++		for ( uint32_t i = 0; i < FgFlowReadback_t::k_uSlots; i++ )
++		{
++			auto &s = g_FgFlowReadback.slots[ i ];
++			if ( s.bInFlight && ulCompleted >= s.ulSeqNo )
++			{
++				s.bInFlight = false;
++				if ( s.mapped && s.w > 0 && s.h > 0 )
++				{
++					FgFlowFrameStats_t st = ComputeFgFlowStatsFromRgba16f(
++						reinterpret_cast<const uint16_t *>( s.mapped ),
++						size_t( s.w ) * size_t( s.h ),
++						0.25f,
++						g_fgParams.occl_safe_occl_thresh );
++					FgTelemetryRecordFlowStats( st );
++				}
++			}
++		}
++	}
++
++	int FgFlowReadbackEnqueue( CVulkanCmdBuffer *pCmdBuffer, CVulkanTexture *pFlowTex )
++	{
++		if ( !g_sFrameGenCsvPath && !g_sFrameGenStatsJsonPath )
++			return -1;
++		if ( !pFlowTex )
++			return -1;
++
++		FgFlowReadbackDrain();
++		const uint32_t uIdx = g_FgFlowReadback.uNext;
++		auto &s = g_FgFlowReadback.slots[ uIdx ];
++		if ( s.bInFlight )
++			return -1;
++
++		const VkDeviceSize needBytes = VkDeviceSize( pFlowTex->width() ) * VkDeviceSize( pFlowTex->height() ) * 8u;
++		if ( s.buf == VK_NULL_HANDLE || s.size < needBytes )
++		{
++			if ( s.mapped ) { g_device.vk.UnmapMemory( g_device.device(), s.mem ); s.mapped = nullptr; }
++			if ( s.buf != VK_NULL_HANDLE ) { g_device.vk.DestroyBuffer( g_device.device(), s.buf, nullptr ); s.buf = VK_NULL_HANDLE; }
++			if ( s.mem != VK_NULL_HANDLE ) { g_device.vk.FreeMemory( g_device.device(), s.mem, nullptr ); s.mem = VK_NULL_HANDLE; }
++
++			VkBufferCreateInfo bci = {
++				.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++				.size = needBytes,
++				.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++			};
++			if ( g_device.vk.CreateBuffer( g_device.device(), &bci, nullptr, &s.buf ) != VK_SUCCESS )
++				return -1;
++			VkMemoryRequirements req{};
++			g_device.vk.GetBufferMemoryRequirements( g_device.device(), s.buf, &req );
++			const uint32_t memType = g_device.findMemoryType(
++				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, req.memoryTypeBits );
++			if ( memType == ~0u )
++				return -1;
++			VkMemoryAllocateInfo mai = {
++				.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++				.allocationSize = req.size,
++				.memoryTypeIndex = memType,
++			};
++			if ( g_device.vk.AllocateMemory( g_device.device(), &mai, nullptr, &s.mem ) != VK_SUCCESS )
++				return -1;
++			g_device.vk.BindBufferMemory( g_device.device(), s.buf, s.mem, 0 );
++			if ( g_device.vk.MapMemory( g_device.device(), s.mem, 0, VK_WHOLE_SIZE, 0, &s.mapped ) != VK_SUCCESS )
++				return -1;
++			s.size = needBytes;
++		}
++
++		VkImageMemoryBarrier barrier = {
++			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
++			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
++			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.image = pFlowTex->vkImage(),
++			.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++		};
++		g_device.vk.CmdPipelineBarrier( pCmdBuffer->rawBuffer(),
++			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++			0, 0, nullptr, 0, nullptr, 1, &barrier );
++
++		VkBufferImageCopy region = {
++			.bufferOffset = 0,
++			.bufferRowLength = 0,
++			.bufferImageHeight = 0,
++			.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++			.imageOffset = { 0, 0, 0 },
++			.imageExtent = { pFlowTex->width(), pFlowTex->height(), 1 },
++		};
++		g_device.vk.CmdCopyImageToBuffer( pCmdBuffer->rawBuffer(), pFlowTex->vkImage(), VK_IMAGE_LAYOUT_GENERAL, s.buf, 1, &region );
++
++		s.w = pFlowTex->width();
++		s.h = pFlowTex->height();
++		g_FgFlowReadback.uNext = ( uIdx + 1u ) % FgFlowReadback_t::k_uSlots;
++		return int( uIdx );
++	}
++
++
+ }
+ 
+ ReshadeEffectPipeline *g_pLastReshadeEffect = nullptr;
+@@ -4968,9 +5088,11 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 				}
+ 
+ 				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 3 );
++				int nFlowRbSlot = bNeedsFlow ? FgFlowReadbackEnqueue( prepCmd.get(), g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ].get() ) : -1;
+ 				// Submit prepCmd immediately (auto-chains on CVulkanDevice's GPU timeline semaphore with zero CPU stall!)
+ 				const uint64_t ulPrepSeq = g_device.submit( std::move( prepCmd ) );
+ 				if ( oFgPrepSlot ) g_FgPrepTiming.pending.push_back( { *oFgPrepSlot, ulPrepSeq, bNeedsFlow } );
++				if ( nFlowRbSlot >= 0 ) { g_FgFlowReadback.slots[ nFlowRbSlot ].ulSeqNo = ulPrepSeq; g_FgFlowReadback.slots[ nFlowRbSlot ].bInFlight = true; }
+ 
+ 				// Pass 2 (Warp at GAME resolution -> frameGenInterp), then feed into native FSR/NIS/SGSR + Overlays!
+ 				if ( bEmitMidpointNow )
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index a907b1f..a6ad298 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -97,6 +97,11 @@ void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlow
+ 	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+ 		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs );
+ }
++void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st )
++{
++	if ( ( g_sFrameGenStatsJsonPath || g_sFrameGenCsvPath ) && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
++		s_fgTelemetry.RecordFlowStats( st );
++}
+ #include "wlserver.hpp"
+ #include "rendervulkan.hpp"
+ #include "steamcompmgr.hpp"
+@@ -11337,6 +11342,13 @@ steamcompmgr_main(int argc, char **argv)
+ 					}
+ 					// Fix #1 (MONOTONIC TIME ORDER): On real frame N+1 arrival, capture N+1 and emit t = 1/mult NOW,
+ 					// then emit 2/mult .. 1.0 (real frame N+1) on the subsequent vblanks! Zero blocking sleep on paint thread.
++					uint64_t uSkippedNow = 0;
++					if ( s_nFrameGenSubframesRemaining > 0 )
++						uSkippedNow += uint64_t( s_nFrameGenSubframesRemaining );
++					if ( nEffectiveMult < nFrameGenMult )
++						uSkippedNow += uint64_t( nFrameGenMult - nEffectiveMult );
++					if ( uSkippedNow > 0 )
++						s_fgTelemetry.RecordSyntheticOutcome( uSkippedNow, 0 );
+ 					s_nFrameGenCycleMult = nEffectiveMult;
+ 					s_nFrameGenSubframesRemaining = nEffectiveMult - 1;
+ 					bFrameGenNewRealFrame = ( nEffectiveMult >= 2 );
+@@ -11394,14 +11406,18 @@ steamcompmgr_main(int argc, char **argv)
+ 							if ( s_pFrameGenCsv )
+ 							{
+ 								setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
+-								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum\n" );
++								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum,scene_cut,fallback_frac,mean_conf,flow_mag_p50,flow_mag_p95,flow_mag_p99,synth_skipped,synth_duplicated\n" );
+ 							}
+ 						}
+ 						if ( s_pFrameGenCsv )
+ 						{
+ 							const double flFtMs = s_ulPrevCsvNs ? double( ulFlipNowNs - s_ulPrevCsvNs ) / 1e6 : 0.0;
+ 							s_ulPrevCsvNs = ulFlipNowNs;
+-							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu\n",
++							const FgFlowFrameStats_t flowSt = s_fgTelemetry.LastFlowStats();
++							const bool bSynthDupNow = bFrameGenSynthetic && ( g_eFrameGenMode.load() == GamescopeFrameGenMode::DUPLICATE || flowSt.scene_cut_triggered );
++							if ( bSynthDupNow )
++								s_fgTelemetry.RecordSyntheticOutcome( 0, 1 );
++							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu,%d,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%d\n",
+ 								(unsigned long long)ulFlipNowNs,
+ 								bFrameGenSynthetic ? "synthetic" : "real",
+ 								flFtMs,
+@@ -11410,7 +11426,15 @@ steamcompmgr_main(int argc, char **argv)
+ 								nFrameGenMult,
+ 								bVblankSyncMode ? 1 : 0,
+ 								bFlipOffVblank ? 1 : 0,
+-								(unsigned long long)s_fgTelemetry.FlipsOffVblank() );
++								(unsigned long long)s_fgTelemetry.FlipsOffVblank(),
++								flowSt.scene_cut_triggered ? 1 : 0,
++								flowSt.fallback_frac,
++								flowSt.mean_conf,
++								flowSt.flow_mag_p50,
++								flowSt.flow_mag_p95,
++								flowSt.flow_mag_p99,
++								0,
++								bSynthDupNow ? 1 : 0 );
+ 						}
+ 					}
+ 				}

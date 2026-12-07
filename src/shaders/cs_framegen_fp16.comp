@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "descriptor_set.h"
+#include "fg_params_block.h"
 
 // Pass 2 FP16 (v6 Intel Xe-LP / UHD Native FP16 Edition):
 // Half-precision ALU doubles throughput & halves register pressure on Intel Gen12/Alder Lake-H 48 EUs.
@@ -23,11 +24,12 @@ uniform layers_t {
     float u_alpha;          // interpolation factor in (0.0, 1.0)
     float u_sceneCutThresh; // luma delta threshold for scene-cut fallback
     float u_flowScale;      // motion vector scale factor
-    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion
+    uint  u_debugMode;      // 0 = off, 1 = split A/B, 2 = flow HSV, 3 = confidence, 4 = occlusion, 5 = param echo
     float u_sharpness;      // synthetic frame RCAS-lite sharpness (0.0..1.0)
     float u_flowMs;         // Vulkan timestamp GPU time for Pass 1B flow (ms)
     float u_warpMs;         // Vulkan timestamp GPU time for Pass 2 warp (ms)
     vec4  u_hudMask;        // optional manual static HUD rect (x, y, w, h) in 0..1 UV
+    FgParams_t u_p;
 };
 
 float16_t luma16(f16vec3 c)
@@ -106,7 +108,7 @@ vec4 sampleBestOf4Flow16(vec2 uv, vec2 invSize, float alpha)
     vec2 d1 = cands[1].xy - cands[0].xy;
     vec2 d2 = cands[2].xy - cands[0].xy;
     vec2 d3 = cands[3].xy - cands[0].xy;
-    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < 1.44)
+    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < u_p.best4_early_out_sq)
         return textureLod(s_samplers[2], uv, 0.0);
 
     vec4 best = cands[0];
@@ -151,6 +153,26 @@ void main()
     uvec2 pos = gl_GlobalInvocationID.xy;
     if (pos.x >= u_width || pos.y >= u_height)
         return;
+
+    if (u_debugMode == 5u)
+    {
+        if (pos.y == 0u && pos.x < 40u)
+        {
+            uint bits = fgParamEchoBits(u_p, pos.x);
+            vec4 enc = vec4(
+                float( bits         & 0xFFu),
+                float((bits >> 8u)  & 0xFFu),
+                float((bits >> 16u) & 0xFFu),
+                float((bits >> 24u) & 0xFFu)
+            ) / 255.0;
+            imageStore(dst, ivec2(pos), enc);
+        }
+        else
+        {
+            imageStore(dst, ivec2(pos), vec4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
 
     vec2 invSize = 1.0 / vec2(u_width, u_height);
     vec2 uv = (vec2(pos) + 0.5) * invSize;
@@ -244,24 +266,22 @@ void main()
     float16_t edgeContrast = max(max(abs(currLuma - luma16(nL)), abs(currLuma - luma16(nR))),
                                  max(abs(currLuma - luma16(nU)), abs(currLuma - luma16(nD))));
     float16_t staticDelta = length(currColor - prevColor);
-    float16_t hudProtect = (1.0hf - smoothstep(0.008hf, 0.025hf, staticDelta)) * smoothstep(0.08hf, 0.22hf, edgeContrast);
+    float16_t hudProtect = (1.0hf - smoothstep(float16_t(u_p.hud_static_lo), float16_t(u_p.hud_static_hi), staticDelta)) * smoothstep(float16_t(u_p.hud_edge_lo), float16_t(u_p.hud_edge_hi), edgeContrast);
 
-    f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, 1.20hf);
+    f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, float16_t(u_p.ycocg_gamma));
 
-    // Particle / discrete-flicker guard (e.g. Minecraft fire & smoke popping in/out):
-    // Prevents sudden high-contrast particle pops from smearing across background blocks.
     float16_t warpErr = abs(luma16(warpedPrev) - luma16(warpedCurr));
-    float16_t particlePop = smoothstep(0.22hf, 0.45hf, staticDelta) * smoothstep(0.10hf, 0.28hf, warpErr);
+    float16_t particlePop = smoothstep(float16_t(u_p.particle_static_lo), float16_t(u_p.particle_static_hi), staticDelta) * smoothstep(float16_t(u_p.particle_warp_lo), float16_t(u_p.particle_warp_hi), warpErr);
 
-    float16_t photoConf = 1.0hf - smoothstep(0.04hf, 0.20hf, warpErr);
-    float16_t totalConf = conf * photoConf * (1.0hf - particlePop * 0.85hf);
+    float16_t photoConf = 1.0hf - smoothstep(float16_t(u_p.photo_conf_lo), float16_t(u_p.photo_conf_hi), warpErr);
+    float16_t totalConf = conf * photoConf * (1.0hf - particlePop * float16_t(u_p.particle_weight));
 
     float16_t errPrev = abs(luma16(clampedPrev) - prevLuma);
     float16_t errCurr = abs(luma16(warpedCurr) - currLuma);
-    f16vec3 occlSafe = (errCurr <= errPrev) ? warpedCurr : clampedPrev;
+    f16vec3 occlSafe = (occl > float16_t(u_p.occl_safe_occl_thresh) && warpErr > float16_t(u_p.occl_safe_err_thresh)) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
 
-    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * 0.75hf);
-    f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh))
+    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * float16_t(u_p.occl_blend_weight));
+    f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh) || warpErr > float16_t(u_p.fallback_warp_err))
         ? currColor
         : mix(prevColor, currColor, alpha);
 

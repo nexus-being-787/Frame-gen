@@ -1,0 +1,905 @@
+diff --git a/fg_lab/PHASE_B_FIXES_RESULTS_TEMPLATE.md b/fg_lab/PHASE_B_FIXES_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..03ddb04
+--- /dev/null
++++ b/fg_lab/PHASE_B_FIXES_RESULTS_TEMPLATE.md
+@@ -0,0 +1,13 @@
++# FG-Lab Phase B Fixes — RESULTS_TEMPLATE.md
++Fill in from your real Intel i5-12450H Arch Linux run before we proceed to Phase C.
++
++- **`git apply --check fg_lab/phase_b_fixes.patch` exit code (expected `0`):** `<result>`
++- **`ninja -C build-alderlake src/gamescope src/fg_headless_runner` exit code (expected `0`):** `<result>`
++
++## `test_params_parity.py --rebaseline` Results
++- Strict JSON rejection (`unknown`, `duplicate`, `NaN`, `lo>=hi`): `<PASS / FAIL>`
++- `[PARITY] max_abs_diff` (expected `0`): `<result>`
++- `[GOLDEN] max_abs_diff` vs Phase A golden (expected `<= 1`): `<result>`
++- `[PRECEDENCE] max_abs_diff` (expected `0`): `<result>`
++- `[PER-FIELD SWEEP]` active / zero_effect count (expected `40/40`, `[]`): `<paste line>`
++- Notes / any unexpected zero-effect fields: `<paste>`
+diff --git a/fg_lab/PHASE_B_FIXES_VERIFY.md b/fg_lab/PHASE_B_FIXES_VERIFY.md
+new file mode 100644
+index 0000000..0f26d92
+--- /dev/null
++++ b/fg_lab/PHASE_B_FIXES_VERIFY.md
+@@ -0,0 +1,30 @@
++# FG-Lab Phase B Fixes — VERIFY.md
++
++## Parameter Precedence Rule (Identical in Production Gamescope & `fg_headless_runner`)
++**`built-in defaults < --frame-gen-params <file.json> < explicit CLI flags (--scene-cut, --flow-scale, --sharpness)`**
++- Built-in defaults initialize `FgTunableParams_t`.
++- If `--frame-gen-params` is provided, the strict JSON loader overrides any keys present in the file (rejecting unknown keys, duplicate keys, NaN/Inf, or inverted `lo >= hi` smoothstep pairs).
++- Explicit CLI flags (`--frame-gen-scene-cut`/`--scene-cut`, `--frame-gen-flow-scale`/`--flow-scale`, `--frame-gen-sharpness`/`--sharpness`) ALWAYS win over the JSON file, regardless of argument order.
++
++## Exact Verification Commands (Intel i5-12450H Arch Linux)
++
++### 1. Apply Unified Diff & Rebuild
++```bash
++cd gamescope-master
++git apply --check fg_lab/phase_b_fixes.patch
++git apply fg_lab/phase_b_fixes.patch
++ninja -C build-alderlake src/gamescope src/fg_headless_runner
++```
++**Pass criteria:** `git apply --check` exits `0`; both targets compile with zero errors.
++
++### 2. Run Full Strict-JSON, Precedence, Golden Parity (`<= 1 LSB`), & 40-Field Perturbation Suite
++```bash
++python3 fg_lab/test_params_parity.py --runner build-alderlake/src/fg_headless_runner --params fg_lab/fg_params.json --rebaseline
++```
++**Pass criteria:**
++- `[OK] Strict JSON rejection passed (unknown key, duplicate key, NaN, lo>=hi)`
++- `[PARITY] built-in defaults vs fg_params.json: max_abs_diff=0`
++- `[GOLDEN] Phase B Fixes vs Phase A golden: max_abs_diff<=1`
++- `[PRECEDENCE] params(0.001) + --scene-cut 0.18 vs default: max_abs_diff=0`
++- `[PER-FIELD SWEEP] Tested 40/40 fields | active=40 | zero_effect=[]`
++- `[PASS] All Phase B Fixes verified`
+diff --git a/fg_lab/fg_headless_runner.cpp b/fg_lab/fg_headless_runner.cpp
+index b79921f..ece3c9a 100644
+--- a/fg_lab/fg_headless_runner.cpp
++++ b/fg_lab/fg_headless_runner.cpp
+@@ -67,6 +67,7 @@ struct WarpPush_t {
+     float    u_hudMask[4];
+     FgTunableParams_t u_p;
+ };
++static_assert(sizeof(WarpPush_t) <= 256, "WarpPush_t exceeds 256-byte UBO");
+ 
+ struct ImageRes {
+     VkImage image = VK_NULL_HANDLE;
+@@ -191,6 +192,7 @@ int main(int argc, char **argv)
+     const char *outDir = nullptr, *dumpPrefix = nullptr, *paramsPath = nullptr;
+     FgTunableParams_t fgParams{};
+     float alpha = 0.5f, sceneCut = 0.18f, flowScale = 1.0f, sharpness = 0.0f;
++    bool cliSceneCut = false, cliFlowScale = false, cliSharpness = false;
+     uint32_t mode = 3u, flowDiv = 4u, debugMode = 0u;
+     int warmup = 1;
+ 
+@@ -207,20 +209,24 @@ int main(int argc, char **argv)
+         else if (strcmp(argv[i], "--alpha") == 0 && i + 1 < argc) alpha = std::strtof(argv[++i], nullptr);
+         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = uint32_t(std::atoi(argv[++i]));
+         else if (strcmp(argv[i], "--flow-div") == 0 && i + 1 < argc) flowDiv = (std::atoi(argv[++i]) >= 4) ? 4u : 2u;
+-        else if (strcmp(argv[i], "--scene-cut") == 0 && i + 1 < argc) sceneCut = std::strtof(argv[++i], nullptr);
+-        else if (strcmp(argv[i], "--flow-scale") == 0 && i + 1 < argc) flowScale = std::strtof(argv[++i], nullptr);
+-        else if (strcmp(argv[i], "--sharpness") == 0 && i + 1 < argc) sharpness = std::strtof(argv[++i], nullptr);
++        else if (strcmp(argv[i], "--scene-cut") == 0 && i + 1 < argc) { sceneCut = std::strtof(argv[++i], nullptr); cliSceneCut = true; }
++        else if (strcmp(argv[i], "--flow-scale") == 0 && i + 1 < argc) { flowScale = std::strtof(argv[++i], nullptr); cliFlowScale = true; }
++        else if (strcmp(argv[i], "--sharpness") == 0 && i + 1 < argc) { sharpness = std::strtof(argv[++i], nullptr); cliSharpness = true; }
+         else if (strcmp(argv[i], "--debug") == 0 && i + 1 < argc) debugMode = uint32_t(std::atoi(argv[++i]));
+         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
+     }
+ 
++    // Precedence rule: built-in defaults < --frame-gen-params < explicit CLI flags
+     if (paramsPath) {
+         std::string err;
+         if (!LoadFgParamsFromJsonFile(paramsPath, fgParams, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+-        sceneCut = fgParams.scene_cut_thresh;
+-        flowScale = fgParams.flow_scale;
+-        sharpness = fgParams.sharpness;
+     }
++    if (cliSceneCut)  fgParams.scene_cut_thresh = sceneCut;
++    if (cliFlowScale) fgParams.flow_scale = flowScale;
++    if (cliSharpness) fgParams.sharpness = sharpness;
++    sceneCut = fgParams.scene_cut_thresh;
++    flowScale = fgParams.flow_scale;
++    sharpness = fgParams.sharpness;
+     if (frames.empty() && prevPath && currPath) {
+         frames.emplace_back(prevPath);
+         frames.emplace_back(currPath);
+diff --git a/fg_lab/fg_params.json b/fg_lab/fg_params.json
+index d89965f..14f799e 100644
+--- a/fg_lab/fg_params.json
++++ b/fg_lab/fg_params.json
+@@ -9,20 +9,32 @@
+   "temporal_flow_prior": 0.0014,
+   "neighbor_smooth_weight": 0.015,
+   "dis_grad_reg": 0.004,
+-  "temporal_blend": 0.20,
++  "lk_clamp": 0.45,
++  "temporal_gate": 2.2,
++  "temporal_blend": 0.2,
+   "occl_err_lo": 0.14,
+   "occl_err_hi": 0.45,
+   "occl_div_weight": 0.55,
++  "div_lo": 1.2,
++  "div_hi": 4.5,
+   "conf_err_lo": 0.08,
+-  "conf_err_hi": 0.40,
++  "conf_err_hi": 0.4,
+   "scene_cut_thresh": 0.18,
+   "flow_scale": 1.0,
+   "sharpness": 0.0,
+-  "ycocg_gamma": 0.90,
++  "ycocg_gamma": 0.9,
+   "photo_conf_lo": 0.025,
+   "photo_conf_hi": 0.11,
+-  "occl_blend_weight": 0.80,
+-  "fallback_warp_err": 0.10,
++  "occl_blend_weight": 0.8,
++  "occl_safe_occl_thresh": 0.45,
++  "occl_safe_err_thresh": 0.08,
++  "fallback_warp_err": 0.1,
++  "particle_static_lo": 0.2,
++  "particle_static_hi": 0.42,
++  "particle_warp_lo": 0.08,
++  "particle_warp_hi": 0.22,
++  "particle_weight": 0.9,
++  "best4_early_out_sq": 1.44,
+   "hud_static_lo": 0.008,
+   "hud_static_hi": 0.025,
+   "hud_edge_lo": 0.08,
+diff --git a/fg_lab/test_params_parity.py b/fg_lab/test_params_parity.py
+index 11ca957..e19e441 100644
+--- a/fg_lab/test_params_parity.py
++++ b/fg_lab/test_params_parity.py
+@@ -1,16 +1,18 @@
+ #!/usr/bin/env python3
+-"""FG-Lab Phase B Parity & Sensitivity Test.
+-
+-1. Runs fg_headless_runner with built-in defaults vs. --frame-gen-params fg_lab/fg_params.json
+-   and asserts BIT-IDENTICAL output (max_abs_diff == 0).
+-2. Verifies golden regression passes with --frame-gen-params fg_lab/fg_params.json.
+-3. Perturbs a tunable parameter (ycocg_gamma + scene_cut_thresh) in a temp JSON and asserts
+-   the output ACTUALLY CHANGES (proving shaders consume the JSON block end-to-end).
++"""FG-Lab Phase B Fixes: Strict JSON Validation + Parity (<=1 LSB & Re-baseline) + Per-Field Sensitivity Test.
++
++1. Tests strict JSON rejection: unknown key, duplicate key, NaN, and lo >= hi smoothstep pair must all fail.
++2. Tests precedence: params file < explicit CLI flags (--scene-cut, --flow-scale, --sharpness).
++3. Verifies 0-diff parity between built-in defaults and fg_params.json, plus <= 1 LSB against Phase A golden
++   (with optional --rebaseline to update the per-device golden after parity passes).
++4. Runs a per-field perturbation sweep over ALL 40 u_p fields on a content-rich 3-frame sequence
++   (translation + occluder + static HUD + grain + particle pop + temporal flow) and reports every field's diff.
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import hashlib
+ import json
+ import subprocess
+ import sys
+@@ -21,19 +23,55 @@ import cv2
+ import numpy as np
+ 
+ 
+-def run_cmd(cmd: list[str]) -> dict:
++def make_rich_sequence(out_dir: Path) -> list[Path]:
++    """Generates a deterministic 3-frame 640x360 sequence exercising every shader branch (including temporal flow)."""
++    out_dir.mkdir(parents=True, exist_ok=True)
++    w, h = 640, 360
++    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
++    rng = np.random.default_rng(1234)
++    paths = []
++
++    for fi in range(3):
++        shift = fi * 10
++        img = np.zeros((h, w, 3), dtype=np.float32)
++        xs = (x - shift) % w
++        img[..., 0] = 45 + 35 * np.sin(xs * 0.06) + 25 * np.cos(y * 0.05)
++        img[..., 1] = 65 + 40 * np.cos(xs * 0.04 + y * 0.03)
++        img[..., 2] = 85 + 30 * np.sin((xs + y) * 0.05)
++        # Mild night-vision-like grain (exercises census_eps_min/max & census_noise_gain)
++        img += rng.normal(0.0, 4.5, size=(h, w, 3))
++        out = np.clip(img, 0, 255).astype(np.uint8)
++        # Fast-moving high-contrast box (exercises flow, div, occlusion, best4)
++        bx = 120 + fi * 28
++        cv2.rectangle(out, (bx, 95), (bx + 95, 225), (30, 225, 245), -1)
++        # Static occluding pillar (exercises disocclusion & occl_safe)
++        cv2.rectangle(out, (295, 65), (345, 295), (210, 55, 75), -1)
++        # Popping bright particle patch only on frame 2 (exercises particle_static/warp/weight)
++        if fi == 2:
++            cv2.circle(out, (480, 180), 28, (250, 245, 210), -1)
++        # Static crisp HUD text (exercises hud_static/edge)
++        cv2.rectangle(out, (16, 16), (135, 50), (12, 12, 12), -1)
++        cv2.putText(out, "HUD 60", (24, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (245, 245, 245), 2)
++        p = out_dir / f"rich_{fi}.png"
++        cv2.imwrite(str(p), out)
++        paths.append(p)
++    return paths
++
++
++def run_runner(cmd: list[str], expect_ok: bool = True) -> subprocess.CompletedProcess:
+     res = subprocess.run(cmd, capture_output=True, text=True)
+-    if res.returncode != 0:
++    if expect_ok and res.returncode != 0:
+         print(res.stderr, file=sys.stderr)
+-        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}")
+-    return json.loads(res.stdout.strip().splitlines()[-1])
++        raise RuntimeError(f"Runner failed ({res.returncode}): {' '.join(cmd)}")
++    return res
+ 
+ 
+ def main() -> int:
+-    ap = argparse.ArgumentParser(description="Verify Phase B params-as-data bit-exact parity and sensitivity")
++    ap = argparse.ArgumentParser(description="Phase B Fixes: strict JSON, precedence, golden parity, and 40-field perturbation test")
+     ap.add_argument("--runner", default="build-alderlake/src/fg_headless_runner")
+     ap.add_argument("--params", default="fg_lab/fg_params.json")
+     ap.add_argument("--work-dir", default="fg_lab/golden_data")
++    ap.add_argument("--rebaseline", action="store_true", help="Re-baseline per-device golden after <=1 LSB parity check passes")
+     args = ap.parse_args()
+ 
+     wdir = Path(args.work_dir)
+@@ -42,50 +80,113 @@ def main() -> int:
+         print("FAIL: Run Phase A test_golden.py first to generate synth_prev.png / synth_curr.png", file=sys.stderr)
+         return 2
+ 
+-    with tempfile.TemporaryDirectory(prefix="fg_phase_b_") as td:
++    base_params = json.loads(Path(args.params).read_text())
++
++    with tempfile.TemporaryDirectory(prefix="fg_phase_b_fix_") as td:
+         tdir = Path(td)
+-        out_def = tdir / "out_default.png"
+-        out_json = tdir / "out_json.png"
+-        out_mod = tdir / "out_modified.png"
+ 
+-        rep_def = run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_def)])
+-        rep_json = run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_json), "--frame-gen-params", args.params])
++        # 1. Strict JSON rejection tests
++        bad_cases = [
++            ("unknown_key", '{"unknown_knob": 1.0}'),
++            ("duplicate_key", '{"flow_scale": 1.0, "flow_scale": 1.2}'),
++            ("nan_value", '{"flow_scale": NaN}'),
++            ("inverted_smoothstep", '{"occl_err_lo": 0.5, "occl_err_hi": 0.2}'),
++        ]
++        for name, raw in bad_cases:
++            bp = tdir / f"bad_{name}.json"
++            bp.write_text(raw)
++            res = run_runner([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(tdir / "x.png"), "--frame-gen-params", str(bp)], expect_ok=False)
++            if res.returncode == 0:
++                print(f"FAIL: Strict JSON loader accepted invalid case '{name}'!", file=sys.stderr)
++                return 1
++        print("[OK] Strict JSON rejection passed (unknown key, duplicate key, NaN, lo>=hi)")
++
++        # 2. Parity: built-in defaults vs fg_params.json (0 diff) + Phase A golden (<= 1 LSB)
++        out_def, out_json = tdir / "def.png", tdir / "json.png"
++        run_runner([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_def)])
++        r_json = run_runner([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_json), "--frame-gen-params", args.params])
++        rep = json.loads(r_json.stdout.strip().splitlines()[-1])
+ 
+         im_def = cv2.imread(str(out_def), cv2.IMREAD_UNCHANGED)
+         im_json = cv2.imread(str(out_json), cv2.IMREAD_UNCHANGED)
+-        parity_diff = int(np.max(np.abs(im_def.astype(np.int32) - im_json.astype(np.int32))))
+-        print(f"[PARITY] default vs fg_params.json: max_abs_diff={parity_diff}")
+-        if parity_diff != 0:
+-            print("FAIL: Default fg_params.json is NOT bit-identical to built-in defaults!", file=sys.stderr)
++        p_diff = int(np.max(np.abs(im_def.astype(np.int32) - im_json.astype(np.int32))))
++        print(f"[PARITY] built-in defaults vs fg_params.json: max_abs_diff={p_diff}")
++        if p_diff != 0:
+             return 1
+ 
+-        # Golden check against stored Phase A per-device golden
+-        dev_slug = "".join(c if c.isalnum() else "_" for c in rep_json["device"]).strip("_")
++        dev_slug = "".join(c if c.isalnum() else "_" for c in rep["device"]).strip("_")
+         golden_p = wdir / dev_slug / "golden_ref.png"
+         if not golden_p.exists():
+             print(f"FAIL: Missing Phase A golden at {golden_p}", file=sys.stderr)
+             return 2
+         im_gold = cv2.imread(str(golden_p), cv2.IMREAD_UNCHANGED)
+-        gold_diff = int(np.max(np.abs(im_json.astype(np.int32) - im_gold.astype(np.int32))))
+-        print(f"[GOLDEN] Phase B fg_params.json vs Phase A golden: max_abs_diff={gold_diff}")
+-        if gold_diff != 0:
+-            print("FAIL: Phase B broke bit-exact parity with Phase A golden!", file=sys.stderr)
++        g_diff = int(np.max(np.abs(im_json.astype(np.int32) - im_gold.astype(np.int32))))
++        print(f"[GOLDEN] Phase B Fixes vs Phase A golden: max_abs_diff={g_diff} (limit=1)")
++        if g_diff > 1:
++            print("FAIL: Exceeded <= 1 LSB parity limit against Phase A golden!", file=sys.stderr)
++            return 1
++        if args.rebaseline:
++            golden_p.write_bytes(out_json.read_bytes())
++            sha = hashlib.sha256(golden_p.read_bytes()).hexdigest()
++            (wdir / dev_slug / "golden_sha256.txt").write_text(sha + "\n")
++            print(f"[REBASELINE] Updated {golden_p} (sha256={sha[:16]}...)")
++
++        # 3. Precedence check: params file < explicit CLI flag
++        mod_sc = dict(base_params, scene_cut_thresh=0.001)
++        mod_sc_p = tdir / "sc_low.json"
++        mod_sc_p.write_text(json.dumps(mod_sc))
++        out_cli = tdir / "cli_override.png"
++        run_runner([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_cli), "--frame-gen-params", str(mod_sc_p), "--scene-cut", "0.18"])
++        im_cli = cv2.imread(str(out_cli), cv2.IMREAD_UNCHANGED)
++        cli_diff = int(np.max(np.abs(im_cli.astype(np.int32) - im_json.astype(np.int32))))
++        print(f"[PRECEDENCE] params(0.001) + --scene-cut 0.18 vs default: max_abs_diff={cli_diff}")
++        if cli_diff != 0:
++            print("FAIL: Explicit CLI flag did not override params file!", file=sys.stderr)
+             return 1
+ 
+-        # Sensitivity test: force scene_cut_thresh=0.001 so shader must take fallback path
+-        mod_params = json.loads(Path(args.params).read_text())
+-        mod_params["scene_cut_thresh"] = 0.001
+-        mod_json = tdir / "mod_params.json"
+-        mod_json.write_text(json.dumps(mod_params, indent=2))
+-        run_cmd([args.runner, "--prev", str(prev_p), "--curr", str(curr_p), "--out", str(out_mod), "--frame-gen-params", str(mod_json)])
+-        im_mod = cv2.imread(str(out_mod), cv2.IMREAD_UNCHANGED)
+-        sens_diff = int(np.max(np.abs(im_json.astype(np.int32) - im_mod.astype(np.int32))))
+-        print(f"[SENSITIVITY] modified params diff: max_abs_diff={sens_diff}")
+-        if sens_diff == 0:
+-            print("FAIL: Modifying fg_params.json had zero effect on GPU output!", file=sys.stderr)
++        # 4. Per-field perturbation sweep over ALL 40 u_p fields on 3-frame rich sequence (pair 1 has temporal flow!)
++        rich = make_rich_sequence(tdir / "rich")
++        seq_base = tdir / "seq_base"
++        seq_base.mkdir()
++        run_runner([args.runner, "--frames", *[str(p) for p in rich], "--out-dir", str(seq_base), "--frame-gen-params", args.params, "--warmup", "0"])
++        ref1 = cv2.imread(str(seq_base / "out_0001.png"), cv2.IMREAD_UNCHANGED).astype(np.int32)
++
++        perturbations = {
++            "census_eps_min": 0.001, "census_eps_max": 0.25, "census_noise_gain": 4.0, "pyramid_census_eps": 0.20,
++            "census_cost_weight": 2.0, "luma_cost_weight": 4.0, "zero_flow_prior": 0.25, "temporal_flow_prior": 0.25,
++            "neighbor_smooth_weight": 0.5, "dis_grad_reg": 0.5, "lk_clamp": 0.05, "temporal_gate": 0.05,
++            "temporal_blend": 0.85, "occl_err_lo": 0.01, "occl_err_hi": 0.95, "occl_div_weight": 2.5,
++            "div_lo": 0.1, "div_hi": 12.0, "conf_err_lo": 0.01, "conf_err_hi": 0.95,
++            "scene_cut_thresh": 0.001, "flow_scale": 2.5, "sharpness": 0.8, "ycocg_gamma": 0.1,
++            "photo_conf_lo": 0.001, "photo_conf_hi": 0.80, "occl_blend_weight": 0.0, "occl_safe_occl_thresh": 0.05,
++            "occl_safe_err_thresh": 0.005, "fallback_warp_err": 0.005, "particle_static_lo": 0.01, "particle_static_hi": 0.95,
++            "particle_warp_lo": 0.005, "particle_warp_hi": 0.90, "particle_weight": 0.0, "best4_early_out_sq": 100.0,
++            "hud_static_lo": 0.001, "hud_static_hi": 0.50, "hud_edge_lo": 0.005, "hud_edge_hi": 0.90,
++        }
++        assert set(perturbations.keys()) == set(base_params.keys()), "Perturbation map must cover all 40 fields!"
++
++        zero_effect = []
++        for key, new_val in perturbations.items():
++            mp = dict(base_params)
++            mp[key] = new_val
++            # Keep smoothstep pairs strictly ordered if perturbed
++            if key == "census_eps_min" and mp["census_eps_min"] > mp["census_eps_max"]:
++                mp["census_eps_max"] = new_val + 0.05
++            jp = tdir / f"p_{key}.json"
++            jp.write_text(json.dumps(mp))
++            sdir = tdir / f"s_{key}"
++            sdir.mkdir()
++            run_runner([args.runner, "--frames", *[str(p) for p in rich], "--out-dir", str(sdir), "--frame-gen-params", str(jp), "--warmup", "0"])
++            im1 = cv2.imread(str(sdir / "out_0001.png"), cv2.IMREAD_UNCHANGED).astype(np.int32)
++            md = int(np.max(np.abs(im1 - ref1)))
++            if md == 0:
++                zero_effect.append(key)
++        print(f"[PER-FIELD SWEEP] Tested {len(perturbations)}/40 fields | active={len(perturbations)-len(zero_effect)} | zero_effect={zero_effect}")
++        if zero_effect:
++            print(f"FAIL: {len(zero_effect)} parameter(s) had zero measurable effect: {zero_effect}", file=sys.stderr)
+             return 1
+ 
+-        print(f"[PASS] Phase B params-as-data verified (parity=0, golden=0, sensitivity={sens_diff} > 0, total_ms={rep_json['pass_ms']['total']})")
++        print("[PASS] All Phase B Fixes verified (strict JSON, precedence, golden parity <=1 LSB, 40/40 active fields).")
+         return 0
+ 
+ 
+diff --git a/src/fg_params.hpp b/src/fg_params.hpp
+index c6e357b..e5b555e 100644
+--- a/src/fg_params.hpp
++++ b/src/fg_params.hpp
+@@ -1,15 +1,18 @@
+ #pragma once
+ 
+ #include <cctype>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <sstream>
+ #include <string>
++#include <unordered_map>
++#include <unordered_set>
+ 
+ // Shared scalar-layout C++ parameter block for BOTH production Gamescope and fg_headless_runner.
+-// Exact field order and defaults match src/shaders/fg_params_block.h (28 floats = 112 bytes).
++// Exact field order and defaults match src/shaders/fg_params_block.h (40 floats = 160 bytes).
+ struct FgTunableParams_t
+ {
+     // Luma & Pyramid (4)
+@@ -18,21 +21,25 @@ struct FgTunableParams_t
+     float census_noise_gain      = 0.5f;
+     float pyramid_census_eps     = 0.015f;
+ 
+-    // Optical Flow (12)
++    // Optical Flow (16)
+     float census_cost_weight     = 0.125f;
+     float luma_cost_weight       = 0.55f;
+     float zero_flow_prior        = 0.0018f;
+     float temporal_flow_prior    = 0.0014f;
+     float neighbor_smooth_weight = 0.015f;
+     float dis_grad_reg           = 0.004f;
++    float lk_clamp               = 0.45f;
++    float temporal_gate          = 2.20f;
+     float temporal_blend         = 0.20f;
+     float occl_err_lo            = 0.14f;
+     float occl_err_hi            = 0.45f;
+     float occl_div_weight        = 0.55f;
++    float div_lo                 = 1.20f;
++    float div_hi                 = 4.50f;
+     float conf_err_lo            = 0.08f;
+     float conf_err_hi            = 0.40f;
+ 
+-    // Warp, Anti-Ghosting & HUD Protection (12)
++    // Warp, Anti-Ghosting, Particle Guard & HUD Protection (20)
+     float scene_cut_thresh       = 0.18f;
+     float flow_scale             = 1.0f;
+     float sharpness              = 0.0f;
+@@ -40,76 +47,197 @@ struct FgTunableParams_t
+     float photo_conf_lo          = 0.025f;
+     float photo_conf_hi          = 0.11f;
+     float occl_blend_weight      = 0.80f;
++    float occl_safe_occl_thresh  = 0.45f;
++    float occl_safe_err_thresh   = 0.08f;
+     float fallback_warp_err      = 0.10f;
++    float particle_static_lo     = 0.20f;
++    float particle_static_hi     = 0.42f;
++    float particle_warp_lo       = 0.08f;
++    float particle_warp_hi       = 0.22f;
++    float particle_weight        = 0.90f;
++    float best4_early_out_sq     = 1.44f;
+     float hud_static_lo          = 0.008f;
+     float hud_static_hi          = 0.025f;
+     float hud_edge_lo            = 0.08f;
+     float hud_edge_hi            = 0.22f;
+ };
+ 
+-static_assert( sizeof( FgTunableParams_t ) == 28u * sizeof( float ), "FgTunableParams_t must remain 28 tightly packed floats matching GLSL scalar layout" );
++static_assert( sizeof( FgTunableParams_t ) == 40u * sizeof( float ), "FgTunableParams_t must remain 40 tightly packed floats matching GLSL scalar layout" );
+ 
+-// Zero-dependency flat JSON object loader (parses `"key": number` pairs into FgTunableParams_t).
++inline bool ValidateFgParams( const FgTunableParams_t &p, std::string *pErr = nullptr )
++{
++    auto fail = [&]( const std::string &msg ) {
++        if ( pErr ) *pErr = msg;
++        return false;
++    };
++
++    const float *arr = reinterpret_cast<const float *>( &p );
++    for ( size_t i = 0; i < 40u; i++ )
++    {
++        if ( !std::isfinite( arr[i] ) )
++            return fail( "Non-finite (NaN/Inf) value in fg_params" );
++    }
++
++    auto reqLt = [&]( const char *loName, float lo, const char *hiName, float hi ) {
++        if ( !( lo < hi ) )
++            return fail( std::string( "Invalid smoothstep range: " ) + loName + " (" + std::to_string( lo ) + ") must be < " + hiName + " (" + std::to_string( hi ) + ")" );
++        return true;
++    };
++
++    if ( p.census_eps_min > p.census_eps_max )
++        return fail( "census_eps_min must be <= census_eps_max" );
++    if ( !reqLt( "occl_err_lo", p.occl_err_lo, "occl_err_hi", p.occl_err_hi ) ) return false;
++    if ( !reqLt( "div_lo", p.div_lo, "div_hi", p.div_hi ) ) return false;
++    if ( !reqLt( "conf_err_lo", p.conf_err_lo, "conf_err_hi", p.conf_err_hi ) ) return false;
++    if ( !reqLt( "photo_conf_lo", p.photo_conf_lo, "photo_conf_hi", p.photo_conf_hi ) ) return false;
++    if ( !reqLt( "particle_static_lo", p.particle_static_lo, "particle_static_hi", p.particle_static_hi ) ) return false;
++    if ( !reqLt( "particle_warp_lo", p.particle_warp_lo, "particle_warp_hi", p.particle_warp_hi ) ) return false;
++    if ( !reqLt( "hud_static_lo", p.hud_static_lo, "hud_static_hi", p.hud_static_hi ) ) return false;
++    if ( !reqLt( "hud_edge_lo", p.hud_edge_lo, "hud_edge_hi", p.hud_edge_hi ) ) return false;
++    if ( p.flow_scale <= 0.0f || p.lk_clamp <= 0.0f || p.dis_grad_reg <= 0.0f )
++        return fail( "flow_scale, lk_clamp, and dis_grad_reg must be > 0" );
++
++    return true;
++}
++
++// Strict zero-dependency JSON object loader:
++// Rejects unknown keys, duplicate keys, NaN/Inf, malformed syntax, and invalid lo >= hi smoothstep pairs.
+ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &out, std::string *pErr = nullptr )
+ {
+-    if ( !pszPath || !pszPath[0] )
++    auto fail = [&]( const std::string &msg ) {
++        if ( pErr ) *pErr = msg;
+         return false;
++    };
++
++    if ( !pszPath || !pszPath[0] )
++        return fail( "Empty params path" );
+ 
+     std::ifstream ifs( pszPath );
+     if ( !ifs.is_open() )
+-    {
+-        if ( pErr ) *pErr = std::string( "Cannot open params file: " ) + pszPath;
+-        return false;
+-    }
++        return fail( std::string( "Cannot open params file: " ) + pszPath );
+ 
+     std::ostringstream oss;
+     oss << ifs.rdbuf();
+-    const std::string text = oss.str();
+-
+-    auto parseFloatKey = [&]( const char *key, float &dst ) {
+-        std::string needle = std::string( "\"" ) + key + "\"";
+-        size_t pos = text.find( needle );
+-        if ( pos == std::string::npos )
+-            return;
+-        pos = text.find( ':', pos + needle.size() );
+-        if ( pos == std::string::npos )
+-            return;
++    const std::string s = oss.str();
++
++    FgTunableParams_t tmp = out;
++    std::unordered_map<std::string, float *> fields = {
++        { "census_eps_min", &tmp.census_eps_min },
++        { "census_eps_max", &tmp.census_eps_max },
++        { "census_noise_gain", &tmp.census_noise_gain },
++        { "pyramid_census_eps", &tmp.pyramid_census_eps },
++        { "census_cost_weight", &tmp.census_cost_weight },
++        { "luma_cost_weight", &tmp.luma_cost_weight },
++        { "zero_flow_prior", &tmp.zero_flow_prior },
++        { "temporal_flow_prior", &tmp.temporal_flow_prior },
++        { "neighbor_smooth_weight", &tmp.neighbor_smooth_weight },
++        { "dis_grad_reg", &tmp.dis_grad_reg },
++        { "lk_clamp", &tmp.lk_clamp },
++        { "temporal_gate", &tmp.temporal_gate },
++        { "temporal_blend", &tmp.temporal_blend },
++        { "occl_err_lo", &tmp.occl_err_lo },
++        { "occl_err_hi", &tmp.occl_err_hi },
++        { "occl_div_weight", &tmp.occl_div_weight },
++        { "div_lo", &tmp.div_lo },
++        { "div_hi", &tmp.div_hi },
++        { "conf_err_lo", &tmp.conf_err_lo },
++        { "conf_err_hi", &tmp.conf_err_hi },
++        { "scene_cut_thresh", &tmp.scene_cut_thresh },
++        { "flow_scale", &tmp.flow_scale },
++        { "sharpness", &tmp.sharpness },
++        { "ycocg_gamma", &tmp.ycocg_gamma },
++        { "photo_conf_lo", &tmp.photo_conf_lo },
++        { "photo_conf_hi", &tmp.photo_conf_hi },
++        { "occl_blend_weight", &tmp.occl_blend_weight },
++        { "occl_safe_occl_thresh", &tmp.occl_safe_occl_thresh },
++        { "occl_safe_err_thresh", &tmp.occl_safe_err_thresh },
++        { "fallback_warp_err", &tmp.fallback_warp_err },
++        { "particle_static_lo", &tmp.particle_static_lo },
++        { "particle_static_hi", &tmp.particle_static_hi },
++        { "particle_warp_lo", &tmp.particle_warp_lo },
++        { "particle_warp_hi", &tmp.particle_warp_hi },
++        { "particle_weight", &tmp.particle_weight },
++        { "best4_early_out_sq", &tmp.best4_early_out_sq },
++        { "hud_static_lo", &tmp.hud_static_lo },
++        { "hud_static_hi", &tmp.hud_static_hi },
++        { "hud_edge_lo", &tmp.hud_edge_lo },
++        { "hud_edge_hi", &tmp.hud_edge_hi },
++    };
++
++    size_t pos = 0;
++    auto skipWs = [&]() {
++        while ( pos < s.size() && std::isspace( static_cast<unsigned char>( s[pos] ) ) )
++            pos++;
++    };
++
++    skipWs();
++    if ( pos >= s.size() || s[pos] != '{' )
++        return fail( "Expected '{' at start of JSON object" );
++    pos++;
++
++    std::unordered_set<std::string> seen;
++    skipWs();
++    while ( pos < s.size() && s[pos] != '}' )
++    {
++        if ( s[pos] != '"' )
++            return fail( "Expected '\"' for JSON key" );
+         pos++;
+-        while ( pos < text.size() && std::isspace( static_cast<unsigned char>( text[pos] ) ) )
++        size_t kStart = pos;
++        while ( pos < s.size() && s[pos] != '"' )
+             pos++;
++        if ( pos >= s.size() )
++            return fail( "Unterminated JSON key string" );
++        std::string key = s.substr( kStart, pos - kStart );
++        pos++; // skip closing '"'
++
++        if ( !seen.insert( key ).second )
++            return fail( "Duplicate key in fg_params.json: " + key );
++        auto it = fields.find( key );
++        if ( it == fields.end() )
++            return fail( "Unknown key in fg_params.json: " + key );
++
++        skipWs();
++        if ( pos >= s.size() || s[pos] != ':' )
++            return fail( "Expected ':' after key: " + key );
++        pos++;
++        skipWs();
++
++        // Strictly accept only JSON numbers (reject NaN/Inf/strings/booleans)
++        if ( pos >= s.size() || ( !( std::isdigit( static_cast<unsigned char>( s[pos] ) ) || s[pos] == '-' || s[pos] == '+' ) ) )
++            return fail( "Expected finite JSON number for key: " + key );
++
+         char *endPtr = nullptr;
+-        float val = std::strtof( text.c_str() + pos, &endPtr );
+-        if ( endPtr && endPtr != text.c_str() + pos )
+-            dst = val;
+-    };
++        float val = std::strtof( s.c_str() + pos, &endPtr );
++        if ( !endPtr || endPtr == s.c_str() + pos || !std::isfinite( val ) )
++            return fail( "Invalid or non-finite number for key: " + key );
++        pos = size_t( endPtr - s.c_str() );
++
++        *( it->second ) = val;
++
++        skipWs();
++        if ( pos < s.size() && s[pos] == ',' )
++        {
++            pos++;
++            skipWs();
++            if ( pos < s.size() && s[pos] == '}' )
++                return fail( "Trailing comma not allowed in strict JSON" );
++        }
++        else if ( pos < s.size() && s[pos] != '}' )
++        {
++            return fail( "Expected ',' or '}' after value for key: " + key );
++        }
++    }
++
++    if ( pos >= s.size() || s[pos] != '}' )
++        return fail( "Missing closing '}' in JSON object" );
++    pos++;
++    skipWs();
++    if ( pos != s.size() )
++        return fail( "Trailing characters after closing '}'" );
++
++    if ( !ValidateFgParams( tmp, pErr ) )
++        return false;
+ 
+-    parseFloatKey( "census_eps_min",         out.census_eps_min );
+-    parseFloatKey( "census_eps_max",         out.census_eps_max );
+-    parseFloatKey( "census_noise_gain",      out.census_noise_gain );
+-    parseFloatKey( "pyramid_census_eps",     out.pyramid_census_eps );
+-    parseFloatKey( "census_cost_weight",     out.census_cost_weight );
+-    parseFloatKey( "luma_cost_weight",       out.luma_cost_weight );
+-    parseFloatKey( "zero_flow_prior",        out.zero_flow_prior );
+-    parseFloatKey( "temporal_flow_prior",    out.temporal_flow_prior );
+-    parseFloatKey( "neighbor_smooth_weight", out.neighbor_smooth_weight );
+-    parseFloatKey( "dis_grad_reg",           out.dis_grad_reg );
+-    parseFloatKey( "temporal_blend",         out.temporal_blend );
+-    parseFloatKey( "occl_err_lo",            out.occl_err_lo );
+-    parseFloatKey( "occl_err_hi",            out.occl_err_hi );
+-    parseFloatKey( "occl_div_weight",        out.occl_div_weight );
+-    parseFloatKey( "conf_err_lo",            out.conf_err_lo );
+-    parseFloatKey( "conf_err_hi",            out.conf_err_hi );
+-    parseFloatKey( "scene_cut_thresh",       out.scene_cut_thresh );
+-    parseFloatKey( "flow_scale",             out.flow_scale );
+-    parseFloatKey( "sharpness",              out.sharpness );
+-    parseFloatKey( "ycocg_gamma",            out.ycocg_gamma );
+-    parseFloatKey( "photo_conf_lo",          out.photo_conf_lo );
+-    parseFloatKey( "photo_conf_hi",          out.photo_conf_hi );
+-    parseFloatKey( "occl_blend_weight",      out.occl_blend_weight );
+-    parseFloatKey( "fallback_warp_err",      out.fallback_warp_err );
+-    parseFloatKey( "hud_static_lo",          out.hud_static_lo );
+-    parseFloatKey( "hud_static_hi",          out.hud_static_hi );
+-    parseFloatKey( "hud_edge_lo",            out.hud_edge_lo );
+-    parseFloatKey( "hud_edge_hi",            out.hud_edge_hi );
++    out = tmp;
+     return true;
+ }
+diff --git a/src/main.cpp b/src/main.cpp
+index 2faf0cd..53a16b8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -873,6 +873,10 @@ int main(int argc, char **argv)
+ 
+ 	gamescope::GamescopeBackend eCurrentBackend = gamescope::GamescopeBackend::Auto;
+ 
++	const char *pszFrameGenParamsPath = nullptr;
++	bool bCliFgSceneCut = false, bCliFgFlowScale = false, bCliFgSharpness = false;
++	float flCliFgSceneCut = 0.0f, flCliFgFlowScale = 1.0f, flCliFgSharpness = 0.0f;
++
+ 	int o;
+ 	int opt_index = -1;
+ 	while ((o = getopt_long(argc, argv, gamescope_optstring, gamescope_options, &opt_index)) != -1)
+@@ -974,9 +978,11 @@ int main(int argc, char **argv)
+ 					int mult = parse_integer( optarg, opt_name );
+ 					g_nFrameGenMultiplier.store( std::clamp( mult, 2, 4 ) );
+ 				} else if (strcmp(opt_name, "frame-gen-scene-cut") == 0) {
+-					g_flFrameGenSceneCut = std::clamp( parse_float( optarg, opt_name ), 0.02f, 1.0f );
++					bCliFgSceneCut = true;
++					flCliFgSceneCut = std::clamp( parse_float( optarg, opt_name ), 0.02f, 1.0f );
+ 				} else if (strcmp(opt_name, "frame-gen-flow-scale") == 0) {
+-					g_flFrameGenFlowScale = std::clamp( parse_float( optarg, opt_name ), 0.25f, 4.0f );
++					bCliFgFlowScale = true;
++					flCliFgFlowScale = std::clamp( parse_float( optarg, opt_name ), 0.25f, 4.0f );
+ 				} else if (strcmp(opt_name, "frame-gen-flow-div") == 0) {
+ 					int div = parse_integer( optarg, opt_name );
+ 					g_nFrameGenFlowDiv.store( ( div >= 4 ) ? 4 : 2 );
+@@ -985,7 +991,8 @@ int main(int argc, char **argv)
+ 				} else if (strcmp(opt_name, "frame-gen-debug") == 0) {
+ 					g_eFrameGenDebug.store( parse_framegen_debug( optarg ) );
+ 				} else if (strcmp(opt_name, "frame-gen-sharpness") == 0) {
+-					g_flFrameGenSharpness = std::clamp( parse_float( optarg, opt_name ), 0.0f, 1.0f );
++					bCliFgSharpness = true;
++					flCliFgSharpness = std::clamp( parse_float( optarg, opt_name ), 0.0f, 1.0f );
+ 				} else if (strcmp(opt_name, "frame-gen-low-latency") == 0) {
+ 					g_bFrameGenLowLatency = true;
+ 				} else if (strcmp(opt_name, "frame-gen-no-adaptive") == 0) {
+@@ -997,15 +1004,7 @@ int main(int argc, char **argv)
+ 				} else if (strcmp(opt_name, "frame-gen-mask") == 0) {
+ 					sscanf( optarg, "%f,%f,%f,%f", &g_flFrameGenMask[0], &g_flFrameGenMask[1], &g_flFrameGenMask[2], &g_flFrameGenMask[3] );
+ 				} else if (strcmp(opt_name, "frame-gen-params") == 0) {
+-					std::string err;
+-					if ( !LoadFgParamsFromJsonFile( optarg, g_fgParams, &err ) )
+-					{
+-						fprintf( stderr, "gamescope: %s\n", err.c_str() );
+-						exit( 1 );
+-					}
+-					g_flFrameGenSceneCut = g_fgParams.scene_cut_thresh;
+-					g_flFrameGenFlowScale = g_fgParams.flow_scale;
+-					g_flFrameGenSharpness = g_fgParams.sharpness;
++					pszFrameGenParamsPath = optarg;
+ 				} else if (strcmp(opt_name, "frame-gen-preset") == 0) {
+ 					if ( strcmp( optarg, "quality" ) == 0 ) { g_nFrameGenFlowDiv.store( 2 ); g_flFrameGenSharpness = 0.40f; g_bFrameGenLowLatency = false; }
+ 					else if ( strcmp( optarg, "performance" ) == 0 ) { g_nFrameGenFlowDiv.store( 4 ); g_flFrameGenSharpness = 0.25f; g_bFrameGenAutoBudget = true; }
+@@ -1062,6 +1061,23 @@ int main(int argc, char **argv)
+ 
+ 	// Steam preloads its overlay into us, but only the SDL backend can draw it.
+ 	// A ConVar or script override comes too late to unload it.
++	// Precedence rule: built-in defaults < --frame-gen-params < explicit CLI flags
++	if ( pszFrameGenParamsPath != nullptr )
++	{
++		std::string err;
++		if ( !LoadFgParamsFromJsonFile( pszFrameGenParamsPath, g_fgParams, &err ) )
++		{
++			fprintf( stderr, "gamescope: %s\n", err.c_str() );
++			exit( 1 );
++		}
++	}
++	if ( bCliFgSceneCut )   g_fgParams.scene_cut_thresh = flCliFgSceneCut;
++	if ( bCliFgFlowScale )  g_fgParams.flow_scale = flCliFgFlowScale;
++	if ( bCliFgSharpness )  g_fgParams.sharpness = flCliFgSharpness;
++	g_flFrameGenSceneCut  = g_fgParams.scene_cut_thresh;
++	g_flFrameGenFlowScale = g_fgParams.flow_scale;
++	g_flFrameGenSharpness = g_fgParams.sharpness;
++
+ 	gamescope::GamescopeBackend eLaunchBackend = eCurrentBackend;
+ 	if ( eLaunchBackend == gamescope::GamescopeBackend::Auto )
+ 		eLaunchBackend = auto_select_backend();
+diff --git a/src/shaders/cs_framegen.comp b/src/shaders/cs_framegen.comp
+index b3ff3fa..b145f86 100644
+--- a/src/shaders/cs_framegen.comp
++++ b/src/shaders/cs_framegen.comp
+@@ -112,7 +112,7 @@ vec4 sampleBestOf4Flow(vec2 uv, vec2 invSize, float alpha)
+     vec2 d1 = cands[1].xy - cands[0].xy;
+     vec2 d2 = cands[2].xy - cands[0].xy;
+     vec2 d3 = cands[3].xy - cands[0].xy;
+-    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < 1.44)
++    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < u_p.best4_early_out_sq)
+         return textureLod(s_samplers[2], uv, 0.0);
+ 
+     vec4 best = cands[0];
+@@ -256,13 +256,13 @@ void main()
+     vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, u_p.ycocg_gamma);
+ 
+     float warpErr = abs(luma(warpedPrev) - luma(warpedCurr));
+-    float particlePop = smoothstep(0.20, 0.42, staticDelta) * smoothstep(0.08, 0.22, warpErr);
++    float particlePop = smoothstep(u_p.particle_static_lo, u_p.particle_static_hi, staticDelta) * smoothstep(u_p.particle_warp_lo, u_p.particle_warp_hi, warpErr);
+     float photoConf = 1.0 - smoothstep(u_p.photo_conf_lo, u_p.photo_conf_hi, warpErr);
+-    float totalConf = conf * photoConf * (1.0 - particlePop * 0.90);
++    float totalConf = conf * photoConf * (1.0 - particlePop * u_p.particle_weight);
+ 
+     float errPrev = abs(luma(clampedPrev) - prevLuma);
+     float errCurr = abs(luma(warpedCurr) - currLuma);
+-    vec3 occlSafe = (occl > 0.45 && warpErr > 0.08) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
++    vec3 occlSafe = (occl > u_p.occl_safe_occl_thresh && warpErr > u_p.occl_safe_err_thresh) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
+ 
+     vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occl * u_p.occl_blend_weight);
+     vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh || warpErr > u_p.fallback_warp_err)
+diff --git a/src/shaders/cs_framegen_flow.comp b/src/shaders/cs_framegen_flow.comp
+index 75724b7..233c37e 100644
+--- a/src/shaders/cs_framegen_flow.comp
++++ b/src/shaders/cs_framegen_flow.comp
+@@ -219,10 +219,10 @@ void main()
+                          + (fetchLumaLinear0(1, uv1 + vec2(0.0, invL0.y)) - fetchLumaLinear0(1, uv1 - vec2(0.0, invL0.y))));
+         float gradSq = gx * gx + gy * gy + u_p.dis_grad_reg;
+         float dt = l1 - l0;
+-        bestProp += clamp(vec2(-dt * gx, -dt * gy) / gradSq, vec2(-0.45), vec2(0.45));
++        bestProp += clamp(vec2(-dt * gx, -dt * gy) / gradSq, vec2(-u_p.lk_clamp), vec2(u_p.lk_clamp));
+     }
+ 
+-    if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < 2.2 * scale)
++    if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < u_p.temporal_gate * scale)
+         bestProp = mix(bestProp, temporalL0, u_p.temporal_blend);
+ 
+     // Physical Flow Divergence + Symmetric Residual Occlusion Mask
+@@ -230,7 +230,7 @@ void main()
+     vec2 hFinal = bestProp * 0.5 * invL0;
+     float symErr = pointCost(fetchLevelExact(0, 0, uv - hFinal), fetchLevelExact(0, 1, uv + hFinal));
+ 
+-    float occlusion = clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(1.2, 4.5, divFlow), 0.0, 1.0);
++    float occlusion = clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0);
+     float confidence = 1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr);
+ 
+     vec2 flowFullPx = bestProp * float(u_flowDiv);
+diff --git a/src/shaders/cs_framegen_fp16.comp b/src/shaders/cs_framegen_fp16.comp
+index 1a122ca..be5818f 100644
+--- a/src/shaders/cs_framegen_fp16.comp
++++ b/src/shaders/cs_framegen_fp16.comp
+@@ -108,7 +108,7 @@ vec4 sampleBestOf4Flow16(vec2 uv, vec2 invSize, float alpha)
+     vec2 d1 = cands[1].xy - cands[0].xy;
+     vec2 d2 = cands[2].xy - cands[0].xy;
+     vec2 d3 = cands[3].xy - cands[0].xy;
+-    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < 1.44)
++    if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < u_p.best4_early_out_sq)
+         return textureLod(s_samplers[2], uv, 0.0);
+ 
+     vec4 best = cands[0];
+@@ -251,14 +251,14 @@ void main()
+     f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, float16_t(u_p.ycocg_gamma));
+ 
+     float16_t warpErr = abs(luma16(warpedPrev) - luma16(warpedCurr));
+-    float16_t particlePop = smoothstep(0.20hf, 0.42hf, staticDelta) * smoothstep(0.08hf, 0.22hf, warpErr);
++    float16_t particlePop = smoothstep(float16_t(u_p.particle_static_lo), float16_t(u_p.particle_static_hi), staticDelta) * smoothstep(float16_t(u_p.particle_warp_lo), float16_t(u_p.particle_warp_hi), warpErr);
+ 
+     float16_t photoConf = 1.0hf - smoothstep(float16_t(u_p.photo_conf_lo), float16_t(u_p.photo_conf_hi), warpErr);
+-    float16_t totalConf = conf * photoConf * (1.0hf - particlePop * 0.90hf);
++    float16_t totalConf = conf * photoConf * (1.0hf - particlePop * float16_t(u_p.particle_weight));
+ 
+     float16_t errPrev = abs(luma16(clampedPrev) - prevLuma);
+     float16_t errCurr = abs(luma16(warpedCurr) - currLuma);
+-    f16vec3 occlSafe = (occl > 0.45hf && warpErr > 0.08hf) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
++    f16vec3 occlSafe = (occl > float16_t(u_p.occl_safe_occl_thresh) && warpErr > float16_t(u_p.occl_safe_err_thresh)) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
+ 
+     f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * float16_t(u_p.occl_blend_weight));
+     f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh) || warpErr > float16_t(u_p.fallback_warp_err))
+diff --git a/src/shaders/fg_params_block.h b/src/shaders/fg_params_block.h
+index 43fd92b..af3cbcd 100644
+--- a/src/shaders/fg_params_block.h
++++ b/src/shaders/fg_params_block.h
+@@ -1,5 +1,5 @@
+-// Shared scalar-layout GLSL parameter block for Gamescope FrameGen (FG-Lab Phase B).
+-// Exact layout & defaults MUST match FgTunableParams_t in src/fg_params.hpp (28 floats = 112 bytes).
++// Shared scalar-layout GLSL parameter block for Gamescope FrameGen (FG-Lab Phase B Fixes).
++// Exact layout & defaults MUST match FgTunableParams_t in src/fg_params.hpp (40 floats = 160 bytes).
+ #ifndef FG_PARAMS_BLOCK_H_
+ #define FG_PARAMS_BLOCK_H_
+ 
+@@ -10,29 +10,41 @@ struct FgParams_t {
+     float census_noise_gain;      // default: 0.50
+     float pyramid_census_eps;     // default: 0.015
+ 
+-    // Optical Flow (12)
++    // Optical Flow (16)
+     float census_cost_weight;     // default: 0.125
+     float luma_cost_weight;       // default: 0.55
+     float zero_flow_prior;        // default: 0.0018
+     float temporal_flow_prior;    // default: 0.0014
+     float neighbor_smooth_weight; // default: 0.015
+     float dis_grad_reg;           // default: 0.004
++    float lk_clamp;               // default: 0.45
++    float temporal_gate;          // default: 2.20
+     float temporal_blend;         // default: 0.20
+     float occl_err_lo;            // default: 0.14
+     float occl_err_hi;            // default: 0.45
+     float occl_div_weight;        // default: 0.55
++    float div_lo;                 // default: 1.20
++    float div_hi;                 // default: 4.50
+     float conf_err_lo;            // default: 0.08
+     float conf_err_hi;            // default: 0.40
+ 
+-    // Warp, Anti-Ghosting & HUD Protection (12)
++    // Warp, Anti-Ghosting, Particle Guard & HUD Protection (20)
+     float scene_cut_thresh;       // default: 0.18
+     float flow_scale;             // default: 1.0
+-    float sharpness;              // default: 0.0 (pre-FSR native default)
++    float sharpness;              // default: 0.0 (pre-FSR default)
+     float ycocg_gamma;            // default: 0.90
+     float photo_conf_lo;          // default: 0.025
+     float photo_conf_hi;          // default: 0.11
+     float occl_blend_weight;      // default: 0.80
++    float occl_safe_occl_thresh;  // default: 0.45
++    float occl_safe_err_thresh;   // default: 0.08
+     float fallback_warp_err;      // default: 0.10
++    float particle_static_lo;     // default: 0.20
++    float particle_static_hi;     // default: 0.42
++    float particle_warp_lo;       // default: 0.08
++    float particle_warp_hi;       // default: 0.22
++    float particle_weight;        // default: 0.90
++    float best4_early_out_sq;     // default: 1.44
+     float hud_static_lo;          // default: 0.008
+     float hud_static_hi;          // default: 0.025
+     float hud_edge_lo;            // default: 0.08

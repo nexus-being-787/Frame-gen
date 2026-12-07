@@ -243,3 +243,10 @@ executable('gamescopectl', ['Apps/gamescopectl.cpp'], gamescope_core_src, gamesc
 executable('gamescope-type', ['Apps/gamescope_type.c'], protocols_client_src, dependencies: [dep_wayland, cap_dep], install:true )
 
 executable('gamescope_hotkey_example', ['Apps/gamescope_hotkey_example.cpp'], gamescope_core_src, gamescope_version, protocols_client_src, dependencies: [dep_wayland, xkbcommon, cap_dep], install: false )
+
+executable(
+  'fg_headless_runner',
+  ['../fg_lab/fg_headless_runner.cpp', spirv_shaders],
+  dependencies: [vulkan_dep, stb_dep],
+  install: false,
+)

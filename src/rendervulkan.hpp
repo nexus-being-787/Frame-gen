@@ -628,6 +628,7 @@ struct VulkanOutput_t
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenLuma8;
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenLuma16;
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenFlow;
+	gamescope::OwningRc<CVulkanTexture> frameGenMeta;
 	gamescope::OwningRc<CVulkanTexture> frameGenInterp;
 	uint32_t nFrameGenHistoryIdx = 0;
 	uint32_t nFrameGenHistoryCount = 0;
@@ -779,6 +780,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(CmdClearColorImage) \
 	VK_FUNC(CmdCopyBufferToImage) \
 	VK_FUNC(CmdCopyImage) \
+	VK_FUNC(CmdCopyImageToBuffer) \
 	VK_FUNC(CmdDispatch) \
 	VK_FUNC(CmdDraw) \
 	VK_FUNC(CmdEndRendering) \
@@ -827,6 +829,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(GetQueryPoolResults) \
 	VK_FUNC(GetSemaphoreCounterValue) \
 	VK_FUNC(GetSwapchainImagesKHR) \
+	VK_FUNC(InvalidateMappedMemoryRanges) \
 	VK_FUNC(MapMemory) \
 	VK_FUNC(QueuePresentKHR) \
 	VK_FUNC(QueueSubmit) \
@@ -1038,6 +1041,7 @@ public:
 	void setSamplerNearest(uint32_t slot, bool nearest);
 	void setSamplerUnnormalized(uint32_t slot, bool unnormalized);
 	void bindTarget(gamescope::Rc<CVulkanTexture> target);
+	void bindAuxTarget(gamescope::Rc<CVulkanTexture> target);
 	void clearState();
 	template<class PushData, class... Args>
 	void uploadConstants(Args&&... args);
@@ -1086,6 +1090,7 @@ private:
 	std::bitset<VKR_SAMPLER_SLOTS> m_useSrgb;
 	std::array<SamplerState, VKR_SAMPLER_SLOTS> m_samplerState;
 	CVulkanTexture *m_target;
+	CVulkanTexture *m_auxTarget = nullptr;
 
 	std::array<CVulkanTexture *, VKR_LUT3D_COUNT> m_shaperLut;
 	std::array<CVulkanTexture *, VKR_LUT3D_COUNT> m_lut3D;

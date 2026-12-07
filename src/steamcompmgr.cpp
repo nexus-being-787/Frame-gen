@@ -80,6 +80,28 @@
 #include <inttypes.h>
 
 #include "main.hpp"
+#include "fg_telemetry.hpp"
+static CFgTelemetryTracker s_fgTelemetry;
+void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs )
+{
+	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+		s_fgTelemetry.RecordDrmPageFlip( uSequence, ulPresentTimeNs );
+}
+void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags )
+{
+	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+		s_fgTelemetry.RecordWaylandPresented( ulPresentTimeNs, uFlags );
+}
+void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs )
+{
+	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs );
+}
+void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st )
+{
+	if ( ( g_sFrameGenStatsJsonPath || g_sFrameGenCsvPath ) && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+		s_fgTelemetry.RecordFlowStats( st );
+}
 #include "wlserver.hpp"
 #include "rendervulkan.hpp"
 #include "steamcompmgr.hpp"
@@ -3651,10 +3673,17 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGen
 		}
 	}
 
+	if ( g_bFrameGenForceVsync && frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF )
+		async = false;
+
 	if ( pConnector && pConnector->Present( &frameInfo, async ) != 0 )
 	{
 		return;
 	}
+
+	// Notify MangoApp of every displayed FrameGen frame so the FPS/frametime HUD shows true 60 FPS output!
+	if ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF && frameInfo.bFrameGenSynthetic )
+		pFocus->ulBasePlaneCommitID++;
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
@@ -8169,7 +8198,8 @@ static uint64_t s_PredictedRefreshGrid = 0;
 
 static uint64_t predicted_present_time( const commit_t &commit )
 {
-	return commit.async && cv_tearing_enabled && GetBackend()->SupportsTearing()
+	const bool bFgForceVsync = g_bFrameGenForceVsync && ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
+	return !bFgForceVsync && commit.async && cv_tearing_enabled && GetBackend()->SupportsTearing()
 		? s_PredictedTearingPresentTime : s_PredictedPresentTime;
 }
 
@@ -11156,13 +11186,14 @@ steamcompmgr_main(int argc, char **argv)
 			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
 			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
 			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
-			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus );
+			const bool bFrameGenEnabledNow = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
+			const bool bFgForceVsyncNow = g_bFrameGenForceVsync && bFrameGenEnabledNow;
+			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus ) || bFgForceVsyncNow;
 
 			// If we are compositing, always force sync flips because we currently wait
 			// for composition to finish before submitting.
 			// If we want to do async + composite, we should set up syncfile stuff and have DRM wait on it.
 			const bool bSurfaceWantsAsync = (pPaintFocus->HeldCommits[HELD_COMMIT_BASE] != nullptr && pPaintFocus->HeldCommits[HELD_COMMIT_BASE]->async);
-			const bool bFrameGenEnabledNow = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
 			// Force vblank-synced pacing when FrameGen is active so real & synthetic frames alternate cleanly
 			const bool bTearing = !bFrameGenEnabledNow && cv_tearing_enabled && GetBackend()->SupportsTearing() && bSurfaceWantsAsync;
 
@@ -11311,6 +11342,13 @@ steamcompmgr_main(int argc, char **argv)
 					}
 					// Fix #1 (MONOTONIC TIME ORDER): On real frame N+1 arrival, capture N+1 and emit t = 1/mult NOW,
 					// then emit 2/mult .. 1.0 (real frame N+1) on the subsequent vblanks! Zero blocking sleep on paint thread.
+					uint64_t uSkippedNow = 0;
+					if ( s_nFrameGenSubframesRemaining > 0 )
+						uSkippedNow += uint64_t( s_nFrameGenSubframesRemaining );
+					if ( nEffectiveMult < nFrameGenMult )
+						uSkippedNow += uint64_t( nFrameGenMult - nEffectiveMult );
+					if ( uSkippedNow > 0 )
+						s_fgTelemetry.RecordSyntheticOutcome( uSkippedNow, 0 );
 					s_nFrameGenCycleMult = nEffectiveMult;
 					s_nFrameGenSubframesRemaining = nEffectiveMult - 1;
 					bFrameGenNewRealFrame = ( nEffectiveMult >= 2 );
@@ -11334,34 +11372,71 @@ steamcompmgr_main(int argc, char **argv)
 
 			if ( bShouldPaint )
 			{
-				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame );
+				const bool bFlipAsync = bFgForceVsyncNow ? false : ( eFlipType == FlipType::Async );
+				const bool bVblankSyncMode = ( eFlipType == FlipType::Normal );
+				const bool bFlipOffVblank = ( !vblank ) || bFlipAsync || ( !bVblankSyncMode );
 
-				if ( g_sFrameGenCsvPath && bCanFrameGen )
+				paint_all( pPaintFocus, bFlipAsync, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame );
+
+				if ( bCanFrameGen && ( g_sFrameGenCsvPath || g_sFrameGenStatsJsonPath ) )
 				{
-					static FILE *s_pFrameGenCsv = nullptr;
-					static uint64_t s_ulPrevCsvNs = 0;
-					if ( !s_pFrameGenCsv )
+					const uint64_t ulFlipNowNs = get_time_in_nanos();
+					if ( g_nOutputRefresh > 0 )
+						s_fgTelemetry.SetTargetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
+					const char *pszBeName = GetBackend()->IsSessionBased() ? "drm" : "nested";
+					s_fgTelemetry.RecordFlip(
+						ulFlipNowNs,
+						bFrameGenSynthetic,
+						vblank,
+						bSurfaceWantsAsync,
+						bFlipAsync,
+						bVblankSyncMode,
+						g_sFrameGenStatsJsonPath,
+						g_bFrameGenForceVsync,
+						pszBeName,
+						GetBackend()->IsSessionBased() );
+
+					if ( g_sFrameGenCsvPath )
 					{
-						s_pFrameGenCsv = fopen( g_sFrameGenCsvPath, "w" );
+						static FILE *s_pFrameGenCsv = nullptr;
+						static uint64_t s_ulPrevCsvNs = 0;
+						if ( !s_pFrameGenCsv )
+						{
+							s_pFrameGenCsv = fopen( g_sFrameGenCsvPath, "w" );
+							if ( s_pFrameGenCsv )
+							{
+								setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
+								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum,scene_cut,scene_cut_diff,fallback_frac,mean_conf,flow_mag_p50,flow_mag_p95,flow_mag_p99,synth_skipped,synth_duplicated\n" );
+							}
+						}
 						if ( s_pFrameGenCsv )
 						{
-							setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
-							fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync\n" );
+							const double flFtMs = s_ulPrevCsvNs ? double( ulFlipNowNs - s_ulPrevCsvNs ) / 1e6 : 0.0;
+							s_ulPrevCsvNs = ulFlipNowNs;
+							const FgFlowFrameStats_t flowSt = s_fgTelemetry.LastFlowStats();
+							const bool bSynthDupNow = bFrameGenSynthetic && ( g_eFrameGenMode.load() == GamescopeFrameGenMode::DUPLICATE || flowSt.scene_cut_triggered );
+							if ( bSynthDupNow )
+								s_fgTelemetry.RecordSyntheticOutcome( 0, 1 );
+							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu,%d,%.5f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%d\n",
+								(unsigned long long)ulFlipNowNs,
+								bFrameGenSynthetic ? "synthetic" : "real",
+								flFtMs,
+								s_flRealFrameIntervalNs / 1e6,
+								bFrameGenSynthetic ? flFrameGenAlpha : 1.0f,
+								nFrameGenMult,
+								bVblankSyncMode ? 1 : 0,
+								bFlipOffVblank ? 1 : 0,
+								(unsigned long long)s_fgTelemetry.FlipsOffVblank(),
+								flowSt.scene_cut_triggered ? 1 : 0,
+								flowSt.scene_cut_diff,
+								flowSt.fallback_frac,
+								flowSt.mean_conf,
+								flowSt.flow_mag_p50,
+								flowSt.flow_mag_p95,
+								flowSt.flow_mag_p99,
+								0,
+								bSynthDupNow ? 1 : 0 );
 						}
-					}
-					if ( s_pFrameGenCsv )
-					{
-						const uint64_t ulCsvNow = get_time_in_nanos();
-						const double flFtMs = s_ulPrevCsvNs ? double( ulCsvNow - s_ulPrevCsvNs ) / 1e6 : 0.0;
-						s_ulPrevCsvNs = ulCsvNow;
-						fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d\n",
-							(unsigned long long)ulCsvNow,
-							bFrameGenSynthetic ? "synthetic" : "real",
-							flFtMs,
-							s_flRealFrameIntervalNs / 1e6,
-							bFrameGenSynthetic ? flFrameGenAlpha : 1.0f,
-							nFrameGenMult,
-							eFlipType == FlipType::Normal ? 1 : 0 );
 					}
 				}
 
@@ -11446,6 +11521,11 @@ steamcompmgr_main(int argc, char **argv)
 		vblank = false;
 	}
 
+	if ( g_sFrameGenStatsJsonPath && s_fgTelemetry.TotalFlips() > 0 )
+	{
+		const bool bSess = GetBackend() && GetBackend()->IsSessionBased();
+		s_fgTelemetry.FlushJson( g_sFrameGenStatsJsonPath, g_bFrameGenForceVsync, bSess ? "drm" : "nested", bSess );
+	}
 	steamcompmgr_exit();
 }
 

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "gamescope_shared.h"
+#include "fg_params.hpp"
 
 extern const char *gamescope_optstring;
 extern const struct option *gamescope_options;
@@ -223,6 +224,16 @@ extern bool g_bFrameGenAdaptive;
 extern bool g_bFrameGenAutoBudget;
 extern float g_flFrameGenMask[4]; // normalized x,y,w,h static HUD lock rect
 extern const char *g_sFrameGenCsvPath;
+extern const char *g_sFrameGenStatsJsonPath;
+extern bool g_bFrameGenForceVsync;
+extern std::atomic<float> g_flLastFrameGenFlowMs;
+extern std::atomic<float> g_flLastFrameGenWarpMs;
+void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs );
+void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags );
+struct FgFlowFrameStats_t;
+void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs );
+void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st );
+extern FgTunableParams_t g_fgParams;
 
 void gamescope_cycle_framegen_mode();
 void gamescope_toggle_framegen_flow_dup();

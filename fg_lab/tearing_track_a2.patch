@@ -1,0 +1,982 @@
+diff --git a/fg_lab/TEARING_TRACK_A2_RESULTS_TEMPLATE.md b/fg_lab/TEARING_TRACK_A2_RESULTS_TEMPLATE.md
+new file mode 100644
+index 0000000..7051b0f
+--- /dev/null
++++ b/fg_lab/TEARING_TRACK_A2_RESULTS_TEMPLATE.md
+@@ -0,0 +1,22 @@
++# Tearing Fix Milestone — Track A.2 Real Hardware Results
++
++- **Date:** `<YYYY-MM-DD>`
++- **Session Type:** `<TTY DRM / KDE Plasma Wayland (AllowTearing=false)>`
++- **Game & Resolution:** `<e.g., NFS Most Wanted 1280x800 -> 1920x1200 @ 60 Hz>`
++- **Patch:** `fg_lab/tearing_track_a2.patch`
++
++## 1. Patch & Build
++- `git apply --check fg_lab/tearing_track_a2.patch`: `<PASS / FAIL>`
++- `ninja -C build-alderlake src/gamescope`: `<PASS / FAIL>`
++
++## 2. Analyzer Output (`analyze_track_a_tearing.py`)
++Paste exact stdout (including hardware reality table, per-pass GPU p50/p95/p99 table, and CSV cross-check):
++```text
++<paste output>
++```
++
++## 3. Checklist & Readiness for Track B
++- [ ] `frametime_source == "actual_present_timestamp"` verified
++- [ ] `flips_off_vblank == 0`, `drm_seq_delta_0 == 0`, `wl_feedback_no_vsync == 0`, and CSV/JSON match
++- [ ] Per-pass GPU ms (`luma`, `pyramid`, `flow`, `warp`, `total`) populated with real Vulkan timestamps
++- [ ] Ready to proceed to **Track B** (edge-tear metric, confidence calibration, and flags 1–5)
+diff --git a/fg_lab/TEARING_TRACK_A2_VERIFY.md b/fg_lab/TEARING_TRACK_A2_VERIFY.md
+new file mode 100644
+index 0000000..7351e5d
+--- /dev/null
++++ b/fg_lab/TEARING_TRACK_A2_VERIFY.md
+@@ -0,0 +1,50 @@
++# Tearing Fix Milestone — Track A.2 Verification Guide
++
++All commands run from the `gamescope-master` repository root after applying `fg_lab/tearing_track_a2.patch` on top of `fg_lab/tearing_track_a.patch`.
++
++> Note: Track A.2 modifies C++ and Python only (no GLSL shaders changed). Note that `WaylandBackend.cpp` only adds 1 line inside `Wayland_PresentationFeedback_Presented()` (well away from input/scancode handling).
++
++## 1. Apply patch & rebuild `gamescope`
++```bash
++git apply --check fg_lab/tearing_track_a2.patch
++git apply fg_lab/tearing_track_a2.patch
++ninja -C build-alderlake src/gamescope
++```
++**Pass criteria:**
++- `git apply --check` exits `0` with no conflicts.
++- `ninja` compiles cleanly with zero errors.
++
++## 2. Optional GLSL sanity check (confirms existing shaders still compile cleanly)
++```bash
++glslangValidator -V src/shaders/cs_framegen_luma.comp -o /tmp/luma.spv
++glslangValidator -V src/shaders/cs_framegen_pyramid.comp -o /tmp/pyr.spv
++glslangValidator -V src/shaders/cs_framegen_flow.comp -o /tmp/flow.spv
++glslangValidator -V src/shaders/cs_framegen.comp -o /tmp/warp.spv
++glslangValidator -V src/shaders/cs_framegen_fp16.comp -o /tmp/warp16.spv
++```
++
++## 3. Run live game test with `--frame-gen-force-vsync`, `--frame-gen-stats-json`, and `--frame-gen-csv`
++Run for `>= 600` seconds (or a 60-second smoke test first without `--min-duration-sec 600`):
++```bash
++./build-alderlake/src/gamescope -w 1280 -h 800 -W 1920 -H 1200 -r 60 \
++  --frame-gen opticalflow --frame-gen-multiplier 2 \
++  --frame-gen-force-vsync --frame-gen-stats \
++  --frame-gen-stats-json /tmp/fg_a2_vsync.json \
++  --frame-gen-csv /tmp/fg_a2_vsync.csv \
++  -- <your_game_command>
++```
++
++## 4. Analyze hardware reality, actual present-time jitter & per-pass GPU p50/p95/p99
++```bash
++python3 fg_lab/analyze_track_a_tearing.py \
++  --stats-json /tmp/fg_a2_vsync.json \
++  --csv /tmp/fg_a2_vsync.csv \
++  --min-duration-sec 600 \
++  --assert-zero-off-vblank
++```
++**Pass criteria:**
++- `FT Source` is `actual_present_timestamp` (not `cpu_submit_fallback`).
++- `Off-VBlank == 0`, `Async Sub == 0`, `DRM seq!=1` shows `0 async` (`drm_seq_delta_0 == 0`), `WL no-vsync == 0`.
++- CSV cross-check matches JSON `flips_off_vblank == 0` identically.
++- Per-pass GPU table shows non-zero measured `avg / p50 / p95 / p99` ms for `luma`, `pyramid`, `flow`, `warp`, and `total`.
++- Exits `0` with `[PASS] All Track A.2 checks passed`.
+diff --git a/fg_lab/analyze_track_a_tearing.py b/fg_lab/analyze_track_a_tearing.py
+index efb218f..977642a 100644
+--- a/fg_lab/analyze_track_a_tearing.py
++++ b/fg_lab/analyze_track_a_tearing.py
+@@ -1,11 +1,14 @@
+ #!/usr/bin/env python3
+-"""FG-Lab Tearing Fix Milestone (Track A): Flip-Timing & Off-VBlank Analyzer.
++"""FG-Lab Tearing Fix Milestone (Track A.2): Flip-Timing, Hardware Reality & GPU Pass Analyzer.
+ 
+ Parses --frame-gen-stats-json and/or --frame-gen-csv from real Gamescope runs,
+-compares baseline vs --frame-gen-force-vsync (A/B), and verifies Track A DONE criteria:
+-  - flips_off_vblank == 0
+-  - flips_async_submitted == 0
+-  - optional minimum soak duration (e.g., --min-duration-sec 600 for 10-minute run)
++compares baseline vs --frame-gen-force-vsync (A/B), and verifies Track A.2 criteria:
++  - Evaluates ALL checks before printing PASS or FAIL (never prints PASS prematurely).
++  - Tolerates small elapsed shortfall: elapsed_sec >= min_duration_sec - 1.0.
++  - Fails on ANY CSV/JSON flips_off_vblank mismatch or nonzero CSV off_vblank when --assert-zero-off-vblank.
++  - Checks hardware reality: drm_seq_delta_0 == 0 (no same-vblank async double-flip),
++    wl_feedback_no_vsync == 0 (no non-vsync Wayland present), and reports drm_seq_delta_ne_1.
++  - Prints actual present-time jitter + per-pass GPU ms (luma, pyramid, flow, warp, total: avg/p50/p95/p99).
+ """
+ 
+ from __future__ import annotations
+@@ -23,7 +26,6 @@ def load_csv_summary(csv_path: Path) -> dict[str, Any]:
+     real = 0
+     synth = 0
+     off_vblank = 0
+-    vblank_sync_zero = 0
+     first_ts: int | None = None
+     last_ts: int | None = None
+     with csv_path.open("r", newline="") as f:
+@@ -43,49 +45,69 @@ def load_csv_summary(csv_path: Path) -> dict[str, Any]:
+                     off_vblank += 1
+             elif int(row.get("vblank_sync", "1")) == 0:
+                 off_vblank += 1
+-            if int(row.get("vblank_sync", "1")) == 0:
+-                vblank_sync_zero += 1
+     elapsed = ((last_ts - first_ts) / 1e9) if (first_ts is not None and last_ts is not None) else 0.0
+     return {
+         "csv_total_flips": total,
+         "csv_real_flips": real,
+         "csv_synthetic_flips": synth,
+         "csv_flips_off_vblank": off_vblank,
+-        "csv_vblank_sync_zero": vblank_sync_zero,
+         "csv_elapsed_sec": elapsed,
+     }
+ 
+ 
+-def format_row(label: str, d: dict[str, Any]) -> str:
+-    ft = d.get("frametime_ms", {})
++def format_flip_row(label: str, d: dict[str, Any]) -> str:
++    ft = d.get("present_frametime_ms", {})
++    if not ft or ft.get("samples", 0) == 0:
++        ft = d.get("frametime_ms", {})
++    hr = d.get("hardware_reality", {})
+     return (
+         f"| {label} | {d.get('force_vsync', 'n/a')} | {d.get('backend', 'n/a')} | "
+         f"{d.get('elapsed_sec', 0.0):.1f} | {d.get('total_flips', 0)} | "
+-        f"{d.get('flips_off_vblank', 0)} | {d.get('flips_async_requested', 0)} | "
+-        f"{d.get('flips_async_submitted', 0)} | {d.get('vblank_misses', 0)} | "
+-        f"{ft.get('mean', 0.0):.2f} | {ft.get('p99', 0.0):.2f} | {ft.get('pct_off_target_gt_2ms', 0.0):.2f}% |"
++        f"{d.get('flips_off_vblank', 0)} | {d.get('flips_async_submitted', 0)} | "
++        f"{hr.get('drm_seq_delta_ne_1', 0)} ({hr.get('drm_seq_delta_0', 0)} async) | "
++        f"{hr.get('wl_feedback_no_vsync', 0)} | "
++        f"{ft.get('mean', 0.0):.2f}±{ft.get('stdev', 0.0):.2f} | {ft.get('p99', 0.0):.2f} | "
++        f"{ft.get('pct_off_target_gt_2ms', 0.0):.2f}% | {d.get('frametime_source', 'n/a')} |"
+     )
+ 
+ 
++def print_gpu_pass_table(d: dict[str, Any]) -> None:
++    gp = d.get("gpu_pass_ms", {})
++    if not gp or not isinstance(gp.get("warp"), dict):
++        return
++    print("\n### Per-Pass GPU Timestamps (ms)")
++    print("| Pass | Samples | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) |")
++    print("|---|---:|---:|---:|---:|---:|")
++    for k in ("luma", "pyramid", "flow", "warp", "total"):
++        p = gp.get(k, {})
++        print(
++            f"| {k} | {p.get('samples', 0)} | {p.get('avg', 0.0):.4f} | "
++            f"{p.get('p50', 0.0):.4f} | {p.get('p95', 0.0):.4f} | {p.get('p99', 0.0):.4f} |"
++        )
++
++
+ def main() -> int:
+-    ap = argparse.ArgumentParser(description="Analyze Track A flip-timing telemetry (--frame-gen-stats-json / CSV)")
++    ap = argparse.ArgumentParser(description="Analyze Track A.2 flip-timing, hardware reality & per-pass GPU telemetry")
+     ap.add_argument("--stats-json", required=True, help="Primary --frame-gen-stats-json output path")
+     ap.add_argument("--csv", default=None, help="Optional --frame-gen-csv path to cross-check flips_off_vblank")
+-    ap.add_argument("--baseline-json", default=None, help="Optional baseline (without --frame-gen-force-vsync) JSON for A/B table")
+-    ap.add_argument("--min-duration-sec", type=float, default=0.0, help="Require elapsed_sec >= this value (e.g., 600 for 10-min soak)")
+-    ap.add_argument("--assert-zero-off-vblank", action="store_true", help="Exit non-zero if flips_off_vblank > 0 or flips_async_submitted > 0")
++    ap.add_argument("--baseline-json", default=None, help="Optional baseline JSON for A/B comparison")
++    ap.add_argument("--min-duration-sec", type=float, default=0.0, help="Require elapsed_sec >= min - 1.0s (e.g., 600 for 10-min soak)")
++    ap.add_argument("--assert-zero-off-vblank", action="store_true", help="Fail if any off-vblank, async, DRM seq_delta==0, WL non-vsync, or CSV mismatch occurs")
+     args = ap.parse_args()
+ 
+     cur = json.loads(Path(args.stats_json).read_text())
+     base = json.loads(Path(args.baseline_json).read_text()) if args.baseline_json else None
+ 
+-    print("| Run | force_vsync | Backend | Elapsed (s) | Total Flips | flips_off_vblank | Async Req | Async Sub | VBlank Misses | FT Mean (ms) | FT p99 (ms) | >2ms Off-Target |")
+-    print("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
++    print("| Run | force_vsync | Backend | Elapsed (s) | Flips | Off-VBlank | Async Sub | DRM seq!=1 | WL no-vsync | Present FT (ms) | p99 (ms) | >2ms Off | FT Source |")
++    print("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+     if base is not None:
+-        print(format_row("baseline", base))
+-    print(format_row("candidate", cur))
++        print(format_flip_row("baseline", base))
++    print(format_flip_row("candidate", cur))
++    print_gpu_pass_table(cur)
++
++    # Evaluate ALL checks before printing any PASS/FAIL verdict!
++    failures: list[str] = []
+ 
+-    failed = False
+     if args.csv:
+         cs = load_csv_summary(Path(args.csv))
+         print(
+@@ -93,31 +115,40 @@ def main() -> int:
+             f"synthetic={cs['csv_synthetic_flips']}, flips_off_vblank={cs['csv_flips_off_vblank']}, "
+             f"elapsed={cs['csv_elapsed_sec']:.1f}s"
+         )
+-        if cs["csv_flips_off_vblank"] != cur.get("flips_off_vblank"):
+-            print(
+-                f"[WARN] CSV flips_off_vblank ({cs['csv_flips_off_vblank']}) != JSON flips_off_vblank ({cur.get('flips_off_vblank')})",
+-                file=sys.stderr,
++        json_off = int(cur.get("flips_off_vblank", -1))
++        if cs["csv_flips_off_vblank"] != json_off:
++            failures.append(
++                f"CSV/JSON flips_off_vblank mismatch: csv={cs['csv_flips_off_vblank']} vs json={json_off}"
+             )
+-
+-    if args.min_duration_sec > 0.0 and float(cur.get("elapsed_sec", 0.0)) < args.min_duration_sec:
+-        print(
+-            f"[FAIL] Elapsed {cur.get('elapsed_sec', 0.0):.1f}s < required {args.min_duration_sec:.1f}s",
+-            file=sys.stderr,
+-        )
+-        failed = True
+-
+-    if args.assert_zero_off_vblank:
+-        if int(cur.get("flips_off_vblank", 1)) != 0 or int(cur.get("flips_async_submitted", 1)) != 0:
+-            print(
+-                f"[FAIL] Track A criterion violated: flips_off_vblank={cur.get('flips_off_vblank')}, "
+-                f"flips_async_submitted={cur.get('flips_async_submitted')}",
+-                file=sys.stderr,
++        if args.assert_zero_off_vblank and cs["csv_flips_off_vblank"] != 0:
++            failures.append(f"CSV flips_off_vblank is nonzero ({cs['csv_flips_off_vblank']})")
++
++    if args.min_duration_sec > 0.0:
++        elapsed = float(cur.get("elapsed_sec", 0.0))
++        min_tol = max(0.0, args.min_duration_sec - 1.0)
++        if elapsed < min_tol:
++            failures.append(
++                f"Elapsed {elapsed:.2f}s < required {args.min_duration_sec:.1f}s (tolerance {min_tol:.1f}s)"
+             )
+-            failed = True
+-        else:
+-            print("[PASS] Track A zero off-vblank & zero async-submitted flips verified.")
+ 
+-    return 1 if failed else 0
++    if args.assert_zero_off_vblank:
++        if int(cur.get("flips_off_vblank", 1)) != 0:
++            failures.append(f"JSON flips_off_vblank={cur.get('flips_off_vblank')}")
++        if int(cur.get("flips_async_submitted", 1)) != 0:
++            failures.append(f"JSON flips_async_submitted={cur.get('flips_async_submitted')}")
++        hr = cur.get("hardware_reality", {})
++        if int(hr.get("drm_seq_delta_0", 0)) != 0:
++            failures.append(f"DRM same-vblank async double-flips detected: drm_seq_delta_0={hr.get('drm_seq_delta_0')}")
++        if int(hr.get("wl_feedback_no_vsync", 0)) != 0:
++            failures.append(f"Wayland non-vsync presents detected: wl_feedback_no_vsync={hr.get('wl_feedback_no_vsync')}")
++
++    if failures:
++        for msg in failures:
++            print(f"[FAIL] {msg}", file=sys.stderr)
++        return 1
++
++    print("[PASS] All Track A.2 checks passed (zero off-vblank, hardware reality verified, CSV/JSON consistent).")
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index d1d69a4..ff994fb 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -790,6 +790,7 @@ static void page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsi
+ 
+ 	// This is the last vblank time
+ 	uint64_t vblanktime = sec * 1'000'000'000lu + usec * 1'000lu;
++	FgTelemetryRecordDrmPageFlip( frame, vblanktime );
+ 	GetVBlankTimer().MarkVBlank( vblanktime, true );
+ 
+ 	// TODO: get the fbids_queued instance from data if we ever have more than one in flight
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index 81fa116..fe628c9 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -1838,6 +1838,7 @@ namespace gamescope
+             UpdateVRRRefreshRate();
+         }
+ 
++        FgTelemetryRecordWaylandPresented( ulTime, uFlags );
+         GetVBlankTimer().MarkVBlank( ulTime, true );
+         wp_presentation_feedback_destroy( pFeedback );
+ 
+diff --git a/src/fg_telemetry.hpp b/src/fg_telemetry.hpp
+index de91366..941d6f4 100644
+--- a/src/fg_telemetry.hpp
++++ b/src/fg_telemetry.hpp
+@@ -5,20 +5,37 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+-// Live flip-timing, vblank-sync, and frametime telemetry for --frame-gen-stats-json.
+-// Thread-confined to the steamcompmgr paint thread; flushes atomically via temp-file rename.
++// Live flip-timing, hardware-reality present feedback, and per-pass GPU ms telemetry
++// for --frame-gen-stats-json (Track A.2). Thread-safe across steamcompmgr, DRM flip handler,
++// Wayland presentation feedback, and Vulkan GPU timing drain.
+ class CFgTelemetryTracker
+ {
+ public:
++    struct DistStats_t
++    {
++        size_t samples = 0;
++        double mean = 0.0;
++        double stdev = 0.0;
++        double p50 = 0.0;
++        double p95 = 0.0;
++        double p99 = 0.0;
++        double low1PctFps = 0.0;
++        double low01PctFps = 0.0;
++        double pctOffTargetGt2Ms = 0.0;
++    };
++
+     void SetTargetRefreshHz( double flRefreshHz )
+     {
++        std::scoped_lock lock( m_mutex );
+         if ( flRefreshHz > 1.0 && flRefreshHz < 1000.0 )
+             m_flTargetFrameMs = 1000.0 / flRefreshHz;
+     }
+ 
++    // Called from steamcompmgr paint loop on every FrameGen flip submission.
+     void RecordFlip(
+         uint64_t ulNowNs,
+         bool bSynthetic,
+@@ -26,66 +43,124 @@ public:
+         bool bAsyncRequested,
+         bool bAsyncSubmitted,
+         bool bVblankSyncMode,
+-        float flGpuFlowMs,
+-        float flGpuWarpMs,
+         const char *pszStatsJsonPath,
+         bool bForceVsync,
+         const char *pszBackendName,
+         bool bSessionBased )
+     {
+-        if ( m_ulStartNs == 0 )
+-            m_ulStartNs = ulNowNs;
+-        m_ulLastNs = ulNowNs;
+-
+-        m_uTotalFlips++;
+-        if ( bSynthetic )
+-            m_uSyntheticFlips++;
+-        else
+-            m_uRealFlips++;
+-
+-        if ( bAsyncRequested )
+-            m_uFlipsAsyncRequested++;
+-        if ( bAsyncSubmitted )
+-            m_uFlipsAsyncSubmitted++;
+-
+-        const bool bOffVblank = ( !bVblank ) || bAsyncSubmitted || ( !bVblankSyncMode );
+-        if ( bOffVblank )
+-            m_uFlipsOffVblank++;
+-
+-        if ( m_ulPrevFlipNs > 0 && ulNowNs > m_ulPrevFlipNs )
++        bool bShouldFlush = false;
+         {
+-            const double flFtMs = double( ulNowNs - m_ulPrevFlipNs ) / 1e6;
+-            if ( m_vFrametimesMs.size() < k_nMaxSamples )
+-                m_vFrametimesMs.push_back( flFtMs );
+-
+-            if ( flFtMs > m_flTargetFrameMs * 1.5 )
+-                m_uVblankMisses++;
+-            if ( std::fabs( flFtMs - m_flTargetFrameMs ) > 2.0 )
+-                m_uOffTargetGt2Ms++;
+-        }
+-        m_ulPrevFlipNs = ulNowNs;
++            std::scoped_lock lock( m_mutex );
++            if ( m_ulStartNs == 0 )
++                m_ulStartNs = ulNowNs;
++            m_ulLastNs = ulNowNs;
+ 
+-        if ( flGpuFlowMs > 0.0f )
+-        {
+-            m_flGpuFlowMsSum += double( flGpuFlowMs );
+-            m_uGpuFlowSamples++;
++            m_uTotalFlips++;
++            if ( bSynthetic )
++                m_uSyntheticFlips++;
++            else
++                m_uRealFlips++;
++
++            if ( bAsyncRequested )
++                m_uFlipsAsyncRequested++;
++            if ( bAsyncSubmitted )
++                m_uFlipsAsyncSubmitted++;
++
++            const bool bOffVblank = ( !bVblank ) || bAsyncSubmitted || ( !bVblankSyncMode );
++            if ( bOffVblank )
++                m_uFlipsOffVblank++;
++
++            if ( m_ulPrevCpuFlipNs > 0 && ulNowNs > m_ulPrevCpuFlipNs )
++            {
++                const double flFtMs = double( ulNowNs - m_ulPrevCpuFlipNs ) / 1e6;
++                if ( m_vCpuSubmitMs.size() < k_nMaxSamples )
++                    m_vCpuSubmitMs.push_back( flFtMs );
++                if ( flFtMs > m_flTargetFrameMs * 1.5 )
++                    m_uVblankMisses++;
++                if ( std::fabs( flFtMs - m_flTargetFrameMs ) > 2.0 )
++                    m_uCpuOffTargetGt2Ms++;
++            }
++            m_ulPrevCpuFlipNs = ulNowNs;
++
++            if ( pszStatsJsonPath && pszStatsJsonPath[0] && ( ulNowNs - m_ulLastFlushNs >= 2'000'000'000ull ) )
++            {
++                m_ulLastFlushNs = ulNowNs;
++                bShouldFlush = true;
++            }
+         }
+-        if ( flGpuWarpMs > 0.0f )
++        if ( bShouldFlush )
++            FlushJson( pszStatsJsonPath, bForceVsync, pszBackendName, bSessionBased );
++    }
++
++    // Track A.2 Reality Hook #1: Kernel DRM page_flip_handler (actual CRTC sequence & timestamp).
++    void RecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs )
++    {
++        std::scoped_lock lock( m_mutex );
++        m_uDrmPageFlipEvents++;
++        if ( m_bHasPrevDrmSeq )
+         {
+-            m_flGpuWarpMsSum += double( flGpuWarpMs );
+-            m_uGpuWarpSamples++;
++            const uint32_t uDelta = uSequence - m_uPrevDrmSeq;
++            if ( uDelta != 1u )
++            {
++                m_uDrmSeqDeltaNe1++;
++                if ( uDelta == 0u )
++                    m_uDrmSeqDelta0++;     // True async / double-flip within same vblank
++                else
++                    m_uDrmSeqDeltaGt1++;   // Skipped vblank(s)
++            }
+         }
++        m_uPrevDrmSeq = uSequence;
++        m_bHasPrevDrmSeq = true;
++        RecordActualPresentTimeLocked( ulPresentTimeNs );
++    }
+ 
+-        // Periodic flush every 2 seconds so SIGKILL or abrupt exit still has fresh data
+-        if ( pszStatsJsonPath && pszStatsJsonPath[0] && ( ulNowNs - m_ulLastFlushNs >= 2'000'000'000ull ) )
++    // Track A.2 Reality Hook #2: Wayland wp_presentation_feedback.presented (actual compositor flags & timestamp).
++    // WP_PRESENTATION_FEEDBACK_KIND_VSYNC == 0x1u per presentation-time protocol spec.
++    void RecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags )
++    {
++        std::scoped_lock lock( m_mutex );
++        m_uWlPresentationEvents++;
++        constexpr uint32_t k_uWpFeedbackKindVsync = 0x1u;
++        if ( ( uFlags & k_uWpFeedbackKindVsync ) == 0u )
++            m_uWlFeedbackNoVsync++;
++        RecordActualPresentTimeLocked( ulPresentTimeNs );
++    }
++
++    // Track A.2 Per-Pass GPU Timestamps (negative value = pass not measured in this call).
++    void RecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs )
++    {
++        std::scoped_lock lock( m_mutex );
++        auto push = []( std::vector<double> &v, float ms ) {
++            if ( ms >= 0.0f && std::isfinite( ms ) && v.size() < k_nMaxSamples )
++                v.push_back( double( ms ) );
++        };
++        push( m_vGpuLumaMs, flLumaMs );
++        push( m_vGpuPyramidMs, flPyramidMs );
++        push( m_vGpuFlowMs, flFlowMs );
++        push( m_vGpuWarpMs, flWarpMs );
++
++        if ( flLumaMs >= 0.0f )    m_flLastLumaMs = double( flLumaMs );
++        if ( flPyramidMs >= 0.0f ) m_flLastPyramidMs = double( flPyramidMs );
++        if ( flFlowMs >= 0.0f )    m_flLastFlowMs = double( flFlowMs );
++        if ( flWarpMs >= 0.0f )
+         {
+-            m_ulLastFlushNs = ulNowNs;
+-            FlushJson( pszStatsJsonPath, bForceVsync, pszBackendName, bSessionBased );
++            const double flTotal = m_flLastLumaMs + m_flLastPyramidMs + m_flLastFlowMs + double( flWarpMs );
++            if ( m_vGpuTotalMs.size() < k_nMaxSamples )
++                m_vGpuTotalMs.push_back( flTotal );
+         }
+     }
+ 
+-    uint64_t FlipsOffVblank() const { return m_uFlipsOffVblank; }
+-    uint64_t TotalFlips() const { return m_uTotalFlips; }
++    uint64_t FlipsOffVblank() const
++    {
++        std::scoped_lock lock( m_mutex );
++        return m_uFlipsOffVblank;
++    }
++
++    uint64_t TotalFlips() const
++    {
++        std::scoped_lock lock( m_mutex );
++        return m_uTotalFlips;
++    }
+ 
+     bool FlushJson(
+         const char *pszPath,
+@@ -96,52 +171,50 @@ public:
+         if ( !pszPath || !pszPath[0] )
+             return false;
+ 
++        std::scoped_lock lock( m_mutex );
+         std::string tmpPath = std::string( pszPath ) + ".tmp";
+         FILE *f = std::fopen( tmpPath.c_str(), "w" );
+         if ( !f )
+             return false;
+ 
+-        double flMean = 0.0, flStdev = 0.0, flP50 = 0.0, flP95 = 0.0, flP99 = 0.0;
+-        double flLow1PctFps = 0.0, flLow01PctFps = 0.0, flPctOffTarget = 0.0;
++        const DistStats_t presentStats = ComputeDist( m_vPresentFtMs, m_uPresentOffTargetGt2Ms );
++        const DistStats_t cpuStats     = ComputeDist( m_vCpuSubmitMs, m_uCpuOffTargetGt2Ms );
++        const DistStats_t gpuLuma      = ComputeDist( m_vGpuLumaMs, 0 );
++        const DistStats_t gpuPyramid   = ComputeDist( m_vGpuPyramidMs, 0 );
++        const DistStats_t gpuFlow      = ComputeDist( m_vGpuFlowMs, 0 );
++        const DistStats_t gpuWarp      = ComputeDist( m_vGpuWarpMs, 0 );
++        const DistStats_t gpuTotal     = ComputeDist( m_vGpuTotalMs, 0 );
+ 
+-        if ( !m_vFrametimesMs.empty() )
+-        {
+-            std::vector<double> sorted = m_vFrametimesMs;
+-            std::sort( sorted.begin(), sorted.end() );
+-            const size_t n = sorted.size();
+-
+-            double sum = 0.0;
+-            for ( double v : sorted )
+-                sum += v;
+-            flMean = sum / double( n );
+-
+-            double var = 0.0;
+-            for ( double v : sorted )
+-            {
+-                const double d = v - flMean;
+-                var += d * d;
+-            }
+-            flStdev = std::sqrt( var / double( n ) );
+-
+-            auto pct = [&]( double q ) -> double {
+-                const size_t idx = std::min( n - 1, size_t( q * double( n - 1 ) ) );
+-                return sorted[idx];
+-            };
+-            flP50 = pct( 0.50 );
+-            flP95 = pct( 0.95 );
+-            flP99 = pct( 0.99 );
+-            const double flP999 = pct( 0.999 );
+-
+-            flLow1PctFps = ( flP99 > 1e-4 ) ? ( 1000.0 / flP99 ) : 0.0;
+-            flLow01PctFps = ( flP999 > 1e-4 ) ? ( 1000.0 / flP999 ) : 0.0;
+-            flPctOffTarget = 100.0 * double( m_uOffTargetGt2Ms ) / double( n );
+-        }
++        // Primary frametime_ms prefers actual present-time jitter when hardware/compositor feedback exists
++        const DistStats_t &primaryFt = ( presentStats.samples > 0 ) ? presentStats : cpuStats;
++        const char *pszFtSource = ( presentStats.samples > 0 ) ? "actual_present_timestamp" : "cpu_submit_fallback";
+ 
+         const double flElapsedSec = ( m_ulLastNs > m_ulStartNs ) ? double( m_ulLastNs - m_ulStartNs ) / 1e9 : 0.0;
+-        const double flFlowAvg = m_uGpuFlowSamples ? ( m_flGpuFlowMsSum / double( m_uGpuFlowSamples ) ) : 0.0;
+-        const double flWarpAvg = m_uGpuWarpSamples ? ( m_flGpuWarpMsSum / double( m_uGpuWarpSamples ) ) : 0.0;
+         const char *pszBe = ( pszBackendName && pszBackendName[0] ) ? pszBackendName : "unknown";
+ 
++        auto writePass = [&]( const char *name, const DistStats_t &d, bool comma ) {
++            std::fprintf( f,
++                "    \"%s\": {\"samples\": %zu, \"avg\": %.4f, \"p50\": %.4f, \"p95\": %.4f, \"p99\": %.4f}%s\n",
++                name, d.samples, d.mean, d.p50, d.p95, d.p99, comma ? "," : "" );
++        };
++
++        auto writeFt = [&]( const char *name, const DistStats_t &d, bool comma ) {
++            std::fprintf( f,
++                "  \"%s\": {\n"
++                "    \"samples\": %zu,\n"
++                "    \"mean\": %.4f,\n"
++                "    \"stdev\": %.4f,\n"
++                "    \"p50\": %.4f,\n"
++                "    \"p95\": %.4f,\n"
++                "    \"p99\": %.4f,\n"
++                "    \"low_1pct_fps\": %.2f,\n"
++                "    \"low_0_1pct_fps\": %.2f,\n"
++                "    \"pct_off_target_gt_2ms\": %.3f\n"
++                "  }%s\n",
++                name, d.samples, d.mean, d.stdev, d.p50, d.p95, d.p99,
++                d.low1PctFps, d.low01PctFps, d.pctOffTargetGt2Ms, comma ? "," : "" );
++        };
++
+         std::fprintf( f,
+             "{\n"
+             "  \"force_vsync\": %s,\n"
+@@ -149,6 +222,7 @@ public:
+             "  \"session_based\": %s,\n"
+             "  \"elapsed_sec\": %.3f,\n"
+             "  \"target_frame_ms\": %.3f,\n"
++            "  \"frametime_source\": \"%s\",\n"
+             "  \"total_flips\": %llu,\n"
+             "  \"real_flips\": %llu,\n"
+             "  \"synthetic_flips\": %llu,\n"
+@@ -156,30 +230,20 @@ public:
+             "  \"flips_async_requested\": %llu,\n"
+             "  \"flips_async_submitted\": %llu,\n"
+             "  \"vblank_misses\": %llu,\n"
+-            "  \"frametime_samples\": %zu,\n"
+-            "  \"frametime_ms\": {\n"
+-            "    \"mean\": %.4f,\n"
+-            "    \"stdev\": %.4f,\n"
+-            "    \"p50\": %.4f,\n"
+-            "    \"p95\": %.4f,\n"
+-            "    \"p99\": %.4f,\n"
+-            "    \"low_1pct_fps\": %.2f,\n"
+-            "    \"low_0_1pct_fps\": %.2f,\n"
+-            "    \"pct_off_target_gt_2ms\": %.3f\n"
+-            "  },\n"
+-            "  \"gpu_pass_ms\": {\n"
+-            "    \"flow_avg\": %.4f,\n"
+-            "    \"flow_samples\": %llu,\n"
+-            "    \"warp_avg\": %.4f,\n"
+-            "    \"warp_samples\": %llu,\n"
+-            "    \"total_avg\": %.4f\n"
+-            "  }\n"
+-            "}\n",
++            "  \"hardware_reality\": {\n"
++            "    \"drm_page_flip_events\": %llu,\n"
++            "    \"drm_seq_delta_ne_1\": %llu,\n"
++            "    \"drm_seq_delta_0\": %llu,\n"
++            "    \"drm_seq_delta_gt_1\": %llu,\n"
++            "    \"wl_presentation_events\": %llu,\n"
++            "    \"wl_feedback_no_vsync\": %llu\n"
++            "  },\n",
+             bForceVsync ? "true" : "false",
+             pszBe,
+             bSessionBased ? "true" : "false",
+             flElapsedSec,
+             m_flTargetFrameMs,
++            pszFtSource,
+             (unsigned long long)m_uTotalFlips,
+             (unsigned long long)m_uRealFlips,
+             (unsigned long long)m_uSyntheticFlips,
+@@ -187,11 +251,24 @@ public:
+             (unsigned long long)m_uFlipsAsyncRequested,
+             (unsigned long long)m_uFlipsAsyncSubmitted,
+             (unsigned long long)m_uVblankMisses,
+-            m_vFrametimesMs.size(),
+-            flMean, flStdev, flP50, flP95, flP99, flLow1PctFps, flLow01PctFps, flPctOffTarget,
+-            flFlowAvg, (unsigned long long)m_uGpuFlowSamples,
+-            flWarpAvg, (unsigned long long)m_uGpuWarpSamples,
+-            flFlowAvg + flWarpAvg );
++            (unsigned long long)m_uDrmPageFlipEvents,
++            (unsigned long long)m_uDrmSeqDeltaNe1,
++            (unsigned long long)m_uDrmSeqDelta0,
++            (unsigned long long)m_uDrmSeqDeltaGt1,
++            (unsigned long long)m_uWlPresentationEvents,
++            (unsigned long long)m_uWlFeedbackNoVsync );
++
++        writeFt( "frametime_ms", primaryFt, true );
++        writeFt( "present_frametime_ms", presentStats, true );
++        writeFt( "cpu_submit_frametime_ms", cpuStats, true );
++
++        std::fprintf( f, "  \"gpu_pass_ms\": {\n" );
++        writePass( "luma", gpuLuma, true );
++        writePass( "pyramid", gpuPyramid, true );
++        writePass( "flow", gpuFlow, true );
++        writePass( "warp", gpuWarp, true );
++        writePass( "total", gpuTotal, false );
++        std::fprintf( f, "  }\n}\n" );
+ 
+         std::fclose( f );
+         std::rename( tmpPath.c_str(), pszPath );
+@@ -201,10 +278,69 @@ public:
+ private:
+     static constexpr size_t k_nMaxSamples = 100'000u;
+ 
++    void RecordActualPresentTimeLocked( uint64_t ulPresentTimeNs )
++    {
++        if ( ulPresentTimeNs == 0 )
++            return;
++        if ( m_ulPrevPresentNs > 0 && ulPresentTimeNs > m_ulPrevPresentNs )
++        {
++            const double flFtMs = double( ulPresentTimeNs - m_ulPrevPresentNs ) / 1e6;
++            if ( flFtMs > 0.1 && flFtMs < 2000.0 )
++            {
++                if ( m_vPresentFtMs.size() < k_nMaxSamples )
++                    m_vPresentFtMs.push_back( flFtMs );
++                if ( std::fabs( flFtMs - m_flTargetFrameMs ) > 2.0 )
++                    m_uPresentOffTargetGt2Ms++;
++            }
++        }
++        m_ulPrevPresentNs = ulPresentTimeNs;
++    }
++
++    static DistStats_t ComputeDist( const std::vector<double> &src, uint64_t uOffTargetCount )
++    {
++        DistStats_t out{};
++        if ( src.empty() )
++            return out;
++
++        std::vector<double> sorted = src;
++        std::sort( sorted.begin(), sorted.end() );
++        const size_t n = sorted.size();
++        out.samples = n;
++
++        double sum = 0.0;
++        for ( double v : sorted )
++            sum += v;
++        out.mean = sum / double( n );
++
++        double var = 0.0;
++        for ( double v : sorted )
++        {
++            const double d = v - out.mean;
++            var += d * d;
++        }
++        out.stdev = std::sqrt( var / double( n ) );
++
++        auto pct = [&]( double q ) -> double {
++            const size_t idx = std::min( n - 1, size_t( q * double( n - 1 ) ) );
++            return sorted[idx];
++        };
++        out.p50 = pct( 0.50 );
++        out.p95 = pct( 0.95 );
++        out.p99 = pct( 0.99 );
++        const double flP999 = pct( 0.999 );
++
++        out.low1PctFps = ( out.p99 > 1e-4 ) ? ( 1000.0 / out.p99 ) : 0.0;
++        out.low01PctFps = ( flP999 > 1e-4 ) ? ( 1000.0 / flP999 ) : 0.0;
++        out.pctOffTargetGt2Ms = 100.0 * double( uOffTargetCount ) / double( n );
++        return out;
++    }
++
++    mutable std::mutex m_mutex;
+     double m_flTargetFrameMs = 16.6667;
+     uint64_t m_ulStartNs = 0;
+     uint64_t m_ulLastNs = 0;
+-    uint64_t m_ulPrevFlipNs = 0;
++    uint64_t m_ulPrevCpuFlipNs = 0;
++    uint64_t m_ulPrevPresentNs = 0;
+     uint64_t m_ulLastFlushNs = 0;
+ 
+     uint64_t m_uTotalFlips = 0;
+@@ -214,12 +350,29 @@ private:
+     uint64_t m_uFlipsAsyncRequested = 0;
+     uint64_t m_uFlipsAsyncSubmitted = 0;
+     uint64_t m_uVblankMisses = 0;
+-    uint64_t m_uOffTargetGt2Ms = 0;
++    uint64_t m_uCpuOffTargetGt2Ms = 0;
++    uint64_t m_uPresentOffTargetGt2Ms = 0;
++
++    // Hardware reality counters
++    uint64_t m_uDrmPageFlipEvents = 0;
++    uint64_t m_uDrmSeqDeltaNe1 = 0;
++    uint64_t m_uDrmSeqDelta0 = 0;
++    uint64_t m_uDrmSeqDeltaGt1 = 0;
++    uint32_t m_uPrevDrmSeq = 0;
++    bool m_bHasPrevDrmSeq = false;
++
++    uint64_t m_uWlPresentationEvents = 0;
++    uint64_t m_uWlFeedbackNoVsync = 0;
+ 
+-    double m_flGpuFlowMsSum = 0.0;
+-    uint64_t m_uGpuFlowSamples = 0;
+-    double m_flGpuWarpMsSum = 0.0;
+-    uint64_t m_uGpuWarpSamples = 0;
++    double m_flLastLumaMs = 0.0;
++    double m_flLastPyramidMs = 0.0;
++    double m_flLastFlowMs = 0.0;
+ 
+-    std::vector<double> m_vFrametimesMs;
++    std::vector<double> m_vCpuSubmitMs;
++    std::vector<double> m_vPresentFtMs;
++    std::vector<double> m_vGpuLumaMs;
++    std::vector<double> m_vGpuPyramidMs;
++    std::vector<double> m_vGpuFlowMs;
++    std::vector<double> m_vGpuWarpMs;
++    std::vector<double> m_vGpuTotalMs;
+ };
+diff --git a/src/main.hpp b/src/main.hpp
+index 6fcf128..cb79ce7 100644
+--- a/src/main.hpp
++++ b/src/main.hpp
+@@ -228,6 +228,9 @@ extern const char *g_sFrameGenStatsJsonPath;
+ extern bool g_bFrameGenForceVsync;
+ extern std::atomic<float> g_flLastFrameGenFlowMs;
+ extern std::atomic<float> g_flLastFrameGenWarpMs;
++void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs );
++void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags );
++void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs );
+ extern FgTunableParams_t g_fgParams;
+ 
+ void gamescope_cycle_framegen_mode();
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index bc927f0..a515d60 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4594,6 +4594,11 @@ namespace
+ 			{
+ 				Add( p.pszKeyPre, ulResults[ 0 ], ulResults[ 2 ] );
+ 				Add( p.pszKeyPost, ulResults[ 2 ], ulResults[ 4 ] );
++				if ( strcmp( p.pszKeyPre, "framegen warp" ) == 0 )
++				{
++					const float flWarpMs = float( double( ( ulResults[ 2 ] - ulResults[ 0 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
++					FgTelemetryRecordGpuPassMs( -1.0f, -1.0f, -1.0f, flWarpMs );
++				}
+ 			}
+ 			t.pending.pop_front();
+ 		}
+@@ -4653,7 +4658,7 @@ namespace
+ 	// Returns the slot whose end timestamp the caller writes before submit.
+ 	std::optional<uint32_t> CompositeTimingBegin( CVulkanCmdBuffer *pCmdBuffer )
+ 	{
+-		const bool bWantFgTiming = g_bFrameGenStats || g_bFrameGenAutoBudget || ( g_eFrameGenDebug.load() != GamescopeFrameGenDebug::OFF );
++		const bool bWantFgTiming = g_bFrameGenStats || ( g_sFrameGenStatsJsonPath != nullptr ) || g_bFrameGenAutoBudget || ( g_eFrameGenDebug.load() != GamescopeFrameGenDebug::OFF );
+ 		if ( ( !composite_timing_log.Enabled( LOG_DEBUG ) && !bWantFgTiming ) || !CompositeTimingInit() )
+ 			return std::nullopt;
+ 
+@@ -4686,6 +4691,96 @@ namespace
+ 		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * 3 + ( bMid ? 2 : 1 ) );
+ 		t.pending.push_back( { uSlot, pszKey, bMid ? pszKeyPre : nullptr, bMid ? pszKeyPost : nullptr, 0 } );
+ 	}
++
++	struct FgPrepTiming_t
++	{
++		static constexpr uint32_t k_uSlots = 16;
++		static constexpr uint32_t k_uQueriesPerSlot = 4; // 0=start, 1=after luma, 2=after pyramid, 3=after flow
++		VkQueryPool pool = VK_NULL_HANDLE;
++		bool bInitialized = false;
++		double flPeriodNs = 0.0;
++		uint64_t ulValidMask = ~0ull;
++		uint32_t uNextSlot = 0;
++
++		struct Pending_t
++		{
++			uint32_t uSlot;
++			uint64_t ulSeqNo;
++			bool bRanFlow;
++		};
++		std::deque<Pending_t> pending;
++	};
++	FgPrepTiming_t g_FgPrepTiming;
++
++	bool FgPrepTimingInit()
++	{
++		FgPrepTiming_t &t = g_FgPrepTiming;
++		if ( t.bInitialized )
++			return t.pool != VK_NULL_HANDLE;
++		t.bInitialized = true;
++
++		if ( !CompositeTimingInit() )
++			return false;
++		t.flPeriodNs = g_CompositeTiming.flPeriodNs;
++		t.ulValidMask = g_CompositeTiming.ulValidMask;
++
++		VkQueryPoolCreateInfo info = {
++			.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++			.queryType = VK_QUERY_TYPE_TIMESTAMP,
++			.queryCount = FgPrepTiming_t::k_uSlots * FgPrepTiming_t::k_uQueriesPerSlot,
++		};
++		if ( g_device.vk.CreateQueryPool( g_device.device(), &info, nullptr, &t.pool ) != VK_SUCCESS )
++			t.pool = VK_NULL_HANDLE;
++		return t.pool != VK_NULL_HANDLE;
++	}
++
++	void FgPrepTimingDrain()
++	{
++		FgPrepTiming_t &t = g_FgPrepTiming;
++		if ( t.pool == VK_NULL_HANDLE )
++			return;
++		const uint64_t ulCompleted = g_device.completedSeqNo();
++		while ( !t.pending.empty() && ulCompleted >= t.pending.front().ulSeqNo )
++		{
++			const FgPrepTiming_t::Pending_t p = t.pending.front();
++			uint64_t ulRes[ 4 ] = {};
++			VkResult res = g_device.vk.GetQueryPoolResults(
++				g_device.device(), t.pool, p.uSlot * 4, 4,
++				sizeof( ulRes ), ulRes, sizeof( uint64_t ),
++				VK_QUERY_RESULT_64_BIT );
++			if ( res == VK_SUCCESS )
++			{
++				const float flLumaMs = float( double( ( ulRes[ 1 ] - ulRes[ 0 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
++				const float flPyrMs  = float( double( ( ulRes[ 2 ] - ulRes[ 1 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
++				const float flFlowMs = p.bRanFlow ? float( double( ( ulRes[ 3 ] - ulRes[ 2 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 ) : -1.0f;
++				FgTelemetryRecordGpuPassMs( flLumaMs, flPyrMs, flFlowMs, -1.0f );
++			}
++			t.pending.pop_front();
++		}
++	}
++
++	std::optional<uint32_t> FgPrepTimingBegin( CVulkanCmdBuffer *pCmdBuffer )
++	{
++		if ( !g_bFrameGenStats && !g_sFrameGenStatsJsonPath )
++			return std::nullopt;
++		if ( !FgPrepTimingInit() )
++			return std::nullopt;
++		FgPrepTiming_t &t = g_FgPrepTiming;
++		FgPrepTimingDrain();
++		if ( t.pending.size() >= FgPrepTiming_t::k_uSlots )
++			return std::nullopt;
++		const uint32_t uSlot = t.uNextSlot;
++		t.uNextSlot = ( t.uNextSlot + 1 ) % FgPrepTiming_t::k_uSlots;
++		g_device.vk.CmdResetQueryPool( pCmdBuffer->rawBuffer(), t.pool, uSlot * 4, 4 );
++		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * 4 );
++		return uSlot;
++	}
++
++	void FgPrepTimingMark( CVulkanCmdBuffer *pCmdBuffer, uint32_t uSlot, uint32_t uIdx )
++	{
++		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_FgPrepTiming.pool, uSlot * 4 + uIdx );
++	}
++
+ }
+ 
+ ReshadeEffectPipeline *g_pLastReshadeEffect = nullptr;
+@@ -4811,12 +4906,14 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 				auto dstLuma8  = g_output.frameGenLuma8[ uNextIdx ];
+ 				auto dstLuma16 = g_output.frameGenLuma16[ uNextIdx ];
+ 
++				const std::optional<uint32_t> oFgPrepSlot = FgPrepTimingBegin( prepCmd.get() );
+ 				prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_LUMA ) );
+ 				prepCmd->bindTarget( dstLuma );
+ 				prepCmd->bindTexture( 0, dstHistory ); prepCmd->setTextureSrgb( 0, true ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
+ 				for ( uint32_t i = 1; i < VKR_SAMPLER_SLOTS; i++ ) prepCmd->bindTexture( i, nullptr );
+ 				prepCmd->uploadConstants<FrameGenLumaPushData_t>( dstLuma->width(), dstLuma->height(), uGameW, uGameH );
+ 				prepCmd->dispatch( div_roundup( dstLuma->width(), 8 ), div_roundup( dstLuma->height(), 8 ) );
++				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 1 );
+ 
+ 				// Pass 1A-Pyr: 1/4 -> 1/8 -> 1/16 RG8 pyramid (28 KB + 7 KB, L1/L2 cache resident!)
+ 				prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_PYRAMID ) );
+@@ -4829,6 +4926,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 				prepCmd->bindTexture( 0, dstLuma8 ); prepCmd->setTextureSrgb( 0, false ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
+ 				prepCmd->uploadConstants<FrameGenLumaPushData_t>( dstLuma16->width(), dstLuma16->height(), dstLuma8->width(), dstLuma8->height() );
+ 				prepCmd->dispatch( div_roundup( dstLuma16->width(), 8 ), div_roundup( dstLuma16->height(), 8 ) );
++				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 2 );
+ 
+ 				g_output.nFrameGenHistoryIdx = uNextIdx;
+ 				g_output.ulFrameGenHistoryEpoch++;
+@@ -4869,8 +4967,10 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 					g_output.bFrameGenFlowValid = true;
+ 				}
+ 
++				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 3 );
+ 				// Submit prepCmd immediately (auto-chains on CVulkanDevice's GPU timeline semaphore with zero CPU stall!)
+-				(void)g_device.submit( std::move( prepCmd ) );
++				const uint64_t ulPrepSeq = g_device.submit( std::move( prepCmd ) );
++				if ( oFgPrepSlot ) g_FgPrepTiming.pending.push_back( { *oFgPrepSlot, ulPrepSeq, bNeedsFlow } );
+ 
+ 				// Pass 2 (Warp at GAME resolution -> frameGenInterp), then feed into native FSR/NIS/SGSR + Overlays!
+ 				if ( bEmitMidpointNow )
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index a47b414..a907b1f 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -82,6 +82,21 @@
+ #include "main.hpp"
+ #include "fg_telemetry.hpp"
+ static CFgTelemetryTracker s_fgTelemetry;
++void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs )
++{
++	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
++		s_fgTelemetry.RecordDrmPageFlip( uSequence, ulPresentTimeNs );
++}
++void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags )
++{
++	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
++		s_fgTelemetry.RecordWaylandPresented( ulPresentTimeNs, uFlags );
++}
++void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs )
++{
++	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
++		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs );
++}
+ #include "wlserver.hpp"
+ #include "rendervulkan.hpp"
+ #include "steamcompmgr.hpp"
+@@ -11364,8 +11379,6 @@ steamcompmgr_main(int argc, char **argv)
+ 						bSurfaceWantsAsync,
+ 						bFlipAsync,
+ 						bVblankSyncMode,
+-						g_flLastFrameGenFlowMs.load(),
+-						g_flLastFrameGenWarpMs.load(),
+ 						g_sFrameGenStatsJsonPath,
+ 						g_bFrameGenForceVsync,
+ 						pszBeName,

@@ -4,6 +4,7 @@
 #extension GL_EXT_scalar_block_layout : require
 
 #include "descriptor_set.h"
+#include "fg_params_block.h"
 
 // Pass 1A (v8): 1/4-res RG8_UNORM pre-blurred luma + noise-robust adaptive 8-bit Census.
 // Fix #5: Computes 3x3 Gaussian-smoothed luma for ALL neighbors first (s_smooth[10][10]) so Census
@@ -20,6 +21,7 @@ uniform layers_t {
     uint u_lumaHeight;
     uint u_fullWidth;
     uint u_fullHeight;
+    FgParams_t u_p;
 };
 
 shared float s_raw[12][12];
@@ -78,7 +80,7 @@ void main()
     float lCenter = s_smooth[cy][cx];
     float localNoise = abs(s_raw[cy + 1u][cx + 1u] - lCenter);
     // Adaptive noise-aware Census threshold (0.015 in clean scenes, up to 0.035 in grainy night-vision)
-    float eps = clamp(0.015 + 0.5 * localNoise, 0.015, 0.035);
+    float eps = clamp(u_p.census_eps_min + u_p.census_noise_gain * localNoise, u_p.census_eps_min, u_p.census_eps_max);
 
     uint bits = 0u;
     if (s_smooth[cy - 1u][cx - 1u] > lCenter + eps) bits |= (1u << 0u);

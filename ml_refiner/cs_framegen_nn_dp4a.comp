@@ -1,0 +1,86 @@
+#version 460
+
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+
+// Level 4 Vulkan Compute Shader Kernel: Generic 3x3 INT8 DP4a Convolution for Intel Xe-LP / UHD (Alder Lake GT2).
+// Uses hardware packed 4x8-bit integer dot products (dotPacked4x8EXT -> Intel DP4a instruction, 4 MACs/clock/lane).
+// Runs each layer of IntelFlowRefineNet (~100.5K params) at 1/4 game resolution (320x180) with 8x8 workgroups.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  u_inW;
+    uint  u_inH;
+    uint  u_outW;
+    uint  u_outH;
+    uint  u_inCh4;       // in_ch / 4 (always integer multiple of 4!)
+    uint  u_outCh;       // out_ch
+    uint  u_stride;      // 1 or 2
+    uint  u_actMode;     // 0 = linear, 1 = ReLU6, 2 = residual_add + ReLU6
+    float u_inScale;     // activation dequantization scale
+    float u_outInvScale; // output quantization scale (127.0 / max_out)
+    uint  u_weightOff;   // int32 offset into packed weights SSBO
+    uint  u_scaleOff;    // float offset into per-channel scales SSBO
+    uint  u_biasOff;     // float offset into biases SSBO
+};
+
+// Packed 4x int8 activations stored as int32 per (y, x, c4)
+layout(std430, binding = 0) readonly  buffer InActBuf  { int   inAct[];  };
+layout(std430, binding = 1) writeonly buffer OutActBuf { int   outAct[]; };
+layout(std430, binding = 2) readonly  buffer WeightBuf { int   weights[]; };
+layout(std430, binding = 3) readonly  buffer ParamBuf  { float params[];  };
+layout(std430, binding = 4) readonly  buffer SkipBuf   { int   skipAct[]; };
+
+void main()
+{
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    if (ox >= u_outW || oy >= u_outH)
+        return;
+
+    uint outCh4 = u_outCh / 4u;
+    int ixBase = int(ox * u_stride) - 1;
+    int iyBase = int(oy * u_stride) - 1;
+
+    // Process 4 output channels at a time so we pack 1 int32 (4x int8) per output write!
+    for (uint oc4 = 0u; oc4 < outCh4; oc4++)
+    {
+        int packedOut = 0;
+        for (uint lane = 0u; lane < 4u; lane++)
+        {
+            uint oc = oc4 * 4u + lane;
+            int acc = 0;
+            uint wBase = u_weightOff + oc * 9u * u_inCh4;
+
+            for (int ky = 0; ky < 3; ky++)
+            {
+                int iy = clamp(iyBase + ky, 0, int(u_inH) - 1);
+                for (int kx = 0; kx < 3; kx++)
+                {
+                    int ix = clamp(ixBase + kx, 0, int(u_inW) - 1);
+                    uint inPixelOff = (uint(iy) * u_inW + uint(ix)) * u_inCh4;
+                    uint wTapOff = wBase + uint(ky * 3 + kx) * u_inCh4;
+
+                    for (uint ic4 = 0u; ic4 < u_inCh4; ic4++)
+                    {
+                        // Hardware Intel Xe-LP DP4a: 4x INT8 multiply-accumulate in 1 instruction!
+                        acc = acc + dotPacked4x8EXT(inAct[inPixelOff + ic4], weights[wTapOff + ic4]);
+                    }
+                }
+            }
+
+            float wScale = params[u_scaleOff + oc];
+            float bias   = params[u_biasOff  + oc];
+            float val    = float(acc) * (u_inScale * wScale) + bias;
+
+            if (u_actMode == 1u || u_actMode == 2u)
+                val = clamp(val, 0.0, 6.0); // ReLU6
+
+            int q = clamp(int(round(val * u_outInvScale)), -127, 127);
+            packedOut |= ((q & 0xFF) << (lane * 8u));
+        }
+
+        outAct[(oy * u_outW + ox) * outCh4 + oc4] = packedOut;
+    }
+}

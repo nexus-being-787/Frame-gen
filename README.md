@@ -1,3 +1,5 @@
+> **Custom Vulkan Compute Frame Generation + FG-Lab Fork:** See [**README_FRAMEGEN.md**](README_FRAMEGEN.md) for architecture, Arch Linux build steps, CLI reference, FG-Lab verification suite, and measured hardware data.
+
 ## gamescope: the micro-compositor formerly known as steamcompmgr
 
 In an embedded session usecase, gamescope does the same thing as steamcompmgr, but with less extra copies and latency:
