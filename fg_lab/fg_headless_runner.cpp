@@ -309,13 +309,14 @@ int main(int argc, char **argv)
         : makeComputePipeline(dev, pipeLayout, cs_framegen, sizeof(cs_framegen));
 
     const VkImageUsageFlags rwUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ImageRes imgHist[2]   = { createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage), createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage) };
+    ImageRes imgHist[3]   = { createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage), createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage), createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage) };
     ImageRes imgOut       = createImg(dev, phys, W, H, VK_FORMAT_R8G8B8A8_UNORM, rwUsage);
-    ImageRes imgLuma[2]   = { createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage) };
-    ImageRes imgLuma8[2]  = { createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage) };
-    ImageRes imgLuma16[2] = { createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage) };
+    ImageRes imgLuma[3]   = { createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R8G8_UNORM, rwUsage) };
+    ImageRes imgLuma8[3]  = { createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l8W, l8H, VK_FORMAT_R8G8_UNORM, rwUsage) };
+    ImageRes imgLuma16[3] = { createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage), createImg(dev, phys, l16W, l16H, VK_FORMAT_R8G8_UNORM, rwUsage) };
     ImageRes imgFlow[2]   = { createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage), createImg(dev, phys, fW, fH, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) };
     ImageRes imgMeta      = createImg(dev, phys, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage);
+    ImageRes dummyZero    = createImg(dev, phys, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     ImageRes dummy1D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_1D);
     ImageRes dummy3D      = createImg(dev, phys, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_3D);
 
@@ -360,8 +361,10 @@ int main(int argc, char **argv)
         VkDescriptorImageInfo dstInfo{ VK_NULL_HANDLE, dstView, VK_IMAGE_LAYOUT_GENERAL };
         VkDescriptorImageInfo auxInfo{ VK_NULL_HANDLE, auxView ? auxView : dstView, VK_IMAGE_LAYOUT_GENERAL };
         VkDescriptorImageInfo sampInfos[VKR_SAMPLER_SLOTS]{};
-        for (uint32_t i = 0; i < VKR_SAMPLER_SLOTS; i++)
-            sampInfos[i] = { sampLinear, (i < samplers.size()) ? samplers[i] : imgHist[0].view, VK_IMAGE_LAYOUT_GENERAL };
+        for (uint32_t i = 0; i < VKR_SAMPLER_SLOTS; i++) {
+            VkImageView v = (i < samplers.size() && samplers[i] != VK_NULL_HANDLE) ? samplers[i] : dummyZero.view;
+            sampInfos[i] = { sampLinear, v, VK_IMAGE_LAYOUT_GENERAL };
+        }
         VkDescriptorImageInfo lut1[VKR_LUT3D_COUNT] = { { sampLinear, dummy1D.view, VK_IMAGE_LAYOUT_GENERAL }, { sampLinear, dummy1D.view, VK_IMAGE_LAYOUT_GENERAL } };
         VkDescriptorImageInfo lut3[VKR_LUT3D_COUNT] = { { sampLinear, dummy3D.view, VK_IMAGE_LAYOUT_GENERAL }, { sampLinear, dummy3D.view, VK_IMAGE_LAYOUT_GENERAL } };
         VkWriteDescriptorSet w[7]{};
@@ -402,10 +405,12 @@ int main(int argc, char **argv)
     {
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-        VkImage allImgs[] = { imgHist[0].image, imgHist[1].image, imgOut.image,
-            imgLuma[0].image, imgLuma[1].image, imgLuma8[0].image, imgLuma8[1].image,
-            imgLuma16[0].image, imgLuma16[1].image, imgFlow[0].image, imgFlow[1].image, imgMeta.image,
-            dummy1D.image, dummy3D.image };
+        VkImage allImgs[] = { imgHist[0].image, imgHist[1].image, imgHist[2].image, imgOut.image,
+            imgLuma[0].image, imgLuma[1].image, imgLuma[2].image,
+            imgLuma8[0].image, imgLuma8[1].image, imgLuma8[2].image,
+            imgLuma16[0].image, imgLuma16[1].image, imgLuma16[2].image,
+            imgFlow[0].image, imgFlow[1].image, imgMeta.image,
+            dummyZero.image, dummy1D.image, dummy3D.image };
         VkClearColorValue zero{{ 0.0f, 0.0f, 0.0f, 0.0f }};
         VkImageSubresourceRange rng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         for (VkImage im : allImgs) {
@@ -468,8 +473,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "Frame size mismatch at %s\n", frames[fi].c_str());
             return 1;
         }
-        uint32_t prevHistIdx = currHistIdx;
-        uint32_t nextHistIdx = currHistIdx ^ 1u;
+        uint32_t prevHistIdx  = currHistIdx;
+        uint32_t nextHistIdx  = (currHistIdx + 1u) % 3u;
+        uint32_t prev2HistIdx = (currHistIdx + 2u) % 3u;
         double currPyrMs = ingestFrame(nextHistIdx, px);
         stbi_image_free(px);
         currHistIdx = nextHistIdx;
@@ -484,7 +490,9 @@ int main(int argc, char **argv)
 
         writeSet(3, imgFlow[dstFlowIdx].view, { imgLuma[prevHistIdx].view, imgLuma[currHistIdx].view, imgFlow[prevFlowIdx].view,
             imgLuma8[prevHistIdx].view, imgLuma8[currHistIdx].view, imgLuma16[prevHistIdx].view, imgLuma16[currHistIdx].view }, imgMeta.view);
-        writeSet(4, imgOut.view, { imgHist[prevHistIdx].view, imgHist[currHistIdx].view, imgFlow[dstFlowIdx].view });
+        writeSet(4, imgOut.view, { imgHist[prevHistIdx].view, imgHist[currHistIdx].view, imgFlow[dstFlowIdx].view,
+            VK_NULL_HANDLE, hasPrevFlow ? imgFlow[prevFlowIdx].view : VK_NULL_HANDLE,
+            (fi >= 2 && hasPrevFlow) ? imgHist[prev2HistIdx].view : VK_NULL_HANDLE });
 
         int runs = (fi == 1 ? warmup : 0) + 1;
         uint64_t ts[3]{};
@@ -542,14 +550,14 @@ int main(int argc, char **argv)
         }
 
         const FgFlowFrameStats_t fst = ComputeFgFlowStatsFromRgba16f(
-            reinterpret_cast<const uint16_t *>(stgFlow.mapped), size_t(fW) * size_t(fH), 0.25f, fgParams.occl_safe_occl_thresh,
-            reinterpret_cast<const uint16_t *>(stgMeta.mapped), bHasCachedCoherent);
+            reinterpret_cast<const uint16_t *>(stgFlow.mapped), fW, fH, 0.25f, fgParams.occl_safe_occl_thresh,
+            reinterpret_cast<const uint16_t *>(stgMeta.mapped), bHasCachedCoherent, uint32_t(fi - 1));
         char jsonLine[1536];
         snprintf(jsonLine, sizeof(jsonLine),
-            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f},\"flow_stats\":{\"scene_cut\":%s,\"scene_cut_from_shader\":%s,\"scene_cut_diff\":%.5f,\"fallback_frac\":%.4f,\"mean_conf\":%.4f,\"flow_mag_p50\":%.3f,\"flow_mag_p95\":%.3f,\"flow_mag_p99\":%.3f,\"flow_mag_saturated\":%u,\"stats_cpu_us\":%.2f}}",
+            "{\"pair_idx\":%zu,\"device\":\"%s\",\"width\":%u,\"height\":%u,\"alpha\":%.4f,\"mode\":%u,\"flow_div\":%u,\"has_prev_flow\":%s,\"fp16\":%s,\"pass_ms\":{\"luma_pyr\":%.4f,\"flow\":%.4f,\"warp\":%.4f,\"total\":%.4f},\"flow_stats\":{\"scene_cut\":%s,\"scene_cut_from_shader\":%s,\"scene_cut_diff\":%.5f,\"fallback_frac\":%.4f,\"mean_conf\":%.4f,\"flow_mag_p50\":%.3f,\"flow_mag_p95\":%.3f,\"flow_mag_p99\":%.3f,\"flow_sampled_pixels\":%u,\"flow_mag_saturated\":%u,\"flow_nonfinite\":%u,\"stats_cpu_us\":%.2f}}",
             fi - 1, devProps.deviceName, W, H, alpha, mode, flowDiv, (fi > 1) ? "true" : "false", bFp16 ? "true" : "false",
             currPyrMs, flowMs, warpMs, currPyrMs + flowMs + warpMs,
-            fst.scene_cut_triggered ? "true" : "false", fst.scene_cut_from_shader ? "true" : "false", fst.scene_cut_diff, fst.fallback_frac, fst.mean_conf, fst.flow_mag_p50, fst.flow_mag_p95, fst.flow_mag_p99, fst.flow_mag_saturated, fst.cpu_us);
+            fst.scene_cut_triggered ? "true" : "false", fst.scene_cut_from_shader ? "true" : "false", fst.scene_cut_diff, fst.fallback_frac, fst.mean_conf, fst.flow_mag_p50, fst.flow_mag_p95, fst.flow_mag_p99, fst.flow_sampled_pixels, fst.flow_mag_saturated, fst.flow_nonfinite, fst.cpu_us);
         printf("%s\n", jsonLine);
         if (outDir) {
             char jpath[512];

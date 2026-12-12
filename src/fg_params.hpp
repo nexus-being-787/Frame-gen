@@ -13,7 +13,7 @@
 #include <unordered_set>
 
 // Shared scalar-layout C++ parameter block for BOTH production Gamescope and fg_headless_runner.
-// Exact field order and defaults match src/shaders/fg_params_block.h (40 floats = 160 bytes).
+// Exact field order and defaults match src/shaders/fg_params_block.h (41 floats = 164 bytes).
 struct FgTunableParams_t
 {
     // Luma & Pyramid (4)
@@ -61,9 +61,11 @@ struct FgTunableParams_t
     float hud_static_hi          = 0.025f;
     float hud_edge_lo            = 0.08f;
     float hud_edge_hi            = 0.22f;
+    float ui_protect_strength    = 1.0f;
 };
 
-static_assert( sizeof( FgTunableParams_t ) == 40u * sizeof( float ), "FgTunableParams_t must remain 40 tightly packed floats matching GLSL scalar layout" );
+static constexpr size_t k_nFgParamCount = 41u;
+static_assert( sizeof( FgTunableParams_t ) == k_nFgParamCount * sizeof( float ), "FgTunableParams_t must remain 41 tightly packed floats matching GLSL scalar layout" );
 
 enum class FgParamSource : uint8_t
 {
@@ -85,7 +87,7 @@ inline const char *FgParamSourceName( FgParamSource s )
 }
 
 struct FgParamBound_t { const char *name; float minVal; float maxVal; };
-static constexpr FgParamBound_t k_FgParamBounds[40] = {
+static constexpr FgParamBound_t k_FgParamBounds[k_nFgParamCount] = {
     { "census_eps_min", 0.001f, 0.25f },
     { "census_eps_max", 0.002f, 0.5f },
     { "census_noise_gain", 0.0f, 5.0f },
@@ -126,21 +128,22 @@ static constexpr FgParamBound_t k_FgParamBounds[40] = {
     { "hud_static_hi", 0.005f, 0.6f },
     { "hud_edge_lo", 0.005f, 0.5f },
     { "hud_edge_hi", 0.05f, 1.0f },
+    { "ui_protect_strength", 0.0f, 1.0f },
 };
 
 struct FgParamSources_t
 {
-    FgParamSource sources[40]{};
+    FgParamSource sources[k_nFgParamCount]{};
 
     void set( size_t idx, FgParamSource src )
     {
-        if ( idx < 40u )
+        if ( idx < k_nFgParamCount )
             sources[idx] = src;
     }
 
     bool setByName( const char *name, FgParamSource src )
     {
-        for ( size_t i = 0; i < 40u; i++ )
+        for ( size_t i = 0; i < k_nFgParamCount; i++ )
         {
             if ( std::strcmp( k_FgParamBounds[i].name, name ) == 0 )
             {
@@ -160,7 +163,7 @@ inline bool ValidateFgParams( const FgTunableParams_t &p, std::string *pErr = nu
     };
 
     const float *arr = reinterpret_cast<const float *>( &p );
-    for ( size_t i = 0; i < 40u; i++ )
+    for ( size_t i = 0; i < k_nFgParamCount; i++ )
     {
         if ( !std::isfinite( arr[i] ) )
             return fail( std::string( "Non-finite (NaN/Inf) value for key: " ) + k_FgParamBounds[i].name );
@@ -216,8 +219,8 @@ inline bool LoadFgParamsFromJsonFile( const char *pszPath, FgTunableParams_t &ou
     float *tmpArr = reinterpret_cast<float *>( &tmp );
 
     std::unordered_map<std::string, size_t> fieldIdx;
-    fieldIdx.reserve( 40u );
-    for ( size_t i = 0; i < 40u; i++ )
+    fieldIdx.reserve( k_nFgParamCount );
+    for ( size_t i = 0; i < k_nFgParamCount; i++ )
         fieldIdx[k_FgParamBounds[i].name] = i;
 
     size_t pos = 0;
@@ -309,7 +312,7 @@ inline std::string FormatFgParamsConfigJson( const FgTunableParams_t &p, const F
     char buf[192];
     std::snprintf( buf, sizeof( buf ), "{\"flow_div\":{\"value\":%d,\"source\":\"%s\"},\"params\":{", flowDiv, FgParamSourceName( flowDivSrc ) );
     out += buf;
-    for ( size_t i = 0; i < 40u; i++ )
+    for ( size_t i = 0; i < k_nFgParamCount; i++ )
     {
         std::snprintf( buf, sizeof( buf ), "%s\"%s\":{\"value\":%.9g,\"source\":\"%s\"}",
             ( i == 0u ? "" : "," ), k_FgParamBounds[i].name, double( arr[i] ), FgParamSourceName( src.sources[i] ) );

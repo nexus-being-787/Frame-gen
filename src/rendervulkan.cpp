@@ -58,6 +58,10 @@
 #include "cs_framegen_luma.h"
 #include "cs_framegen_fp16.h"
 #include "cs_framegen_pyramid.h"
+#include "cs_framegen_mask_pack.h"
+#include "cs_framegen_mask_dp4a.h"
+#include "cs_framegen_nn_dp4a.h"
+#include "fg_ml_refiner.hpp"
 
 #define A_CPU
 #include "shaders/ffx_a.h"
@@ -530,9 +534,13 @@ bool CVulkanDevice::createDevice()
 		VkPhysicalDevice16BitStorageFeatures storage16Features = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
 		};
+		VkPhysicalDeviceVulkan13Features vulkan13Features = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+			.pNext = &storage16Features,
+		};
 		VkPhysicalDeviceVulkan12Features vulkan12Features = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-			.pNext = &storage16Features,
+			.pNext = &vulkan13Features,
 		};
 		VkPhysicalDeviceFeatures2 features2 = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -542,8 +550,9 @@ bool CVulkanDevice::createDevice()
 
 		m_bSupportsFp16 = vulkan12Features.shaderFloat16 && features2.features.shaderInt16;
 		const bool bHas16BitStorage = storage16Features.storageBuffer16BitAccess && storage16Features.uniformAndStorageBuffer16BitAccess;
-		const bool bHasInt8 = vulkan12Features.shaderInt8;
-		vk_log.infof( "FrameGen Vulkan features: fp16=%d 16bit_storage=%d int8=%d", m_bSupportsFp16, bHas16BitStorage, bHasInt8 );
+		m_bSupportsInt8 = ( vulkan12Features.shaderInt8 == VK_TRUE );
+		m_bSupportsInt8DotProduct = m_bSupportsInt8 && ( vulkan13Features.shaderIntegerDotProduct == VK_TRUE );
+		vk_log.infof( "FrameGen Vulkan features: fp16=%d 16bit_storage=%d int8=%d dp4a=%d", m_bSupportsFp16, bHas16BitStorage, m_bSupportsInt8, m_bSupportsInt8DotProduct );
 	}
 
 	{
@@ -646,6 +655,7 @@ bool CVulkanDevice::createDevice()
 		.pNext = &maintenance5,
 #endif
 		.dynamicRendering = VK_TRUE,
+		.shaderIntegerDotProduct = m_bSupportsInt8DotProduct ? VK_TRUE : VK_FALSE,
 	};
 
 	VkPhysicalDevicePresentWaitFeaturesKHR presentWaitFeatures = {
@@ -682,6 +692,7 @@ bool CVulkanDevice::createDevice()
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
 		.pNext = std::exchange(features2.pNext, &vulkan12Features),
 		.shaderFloat16 = m_bSupportsFp16,
+		.shaderInt8 = m_bSupportsInt8 ? VK_TRUE : VK_FALSE,
 		.scalarBlockLayout = VK_TRUE,
 		.timelineSemaphore = VK_TRUE,
 	};
@@ -3477,6 +3488,8 @@ bool vulkan_remake_swapchain( void )
 		pLumaTex = nullptr;
 	for (auto& pFlowTex : pOutput->frameGenFlow)
 		pFlowTex = nullptr;
+	pOutput->frameGenMeta = nullptr;
+	pOutput->frameGenMlMask = nullptr;
 	pOutput->frameGenInterp = nullptr;
 	pOutput->nFrameGenHistoryIdx = 0;
 	pOutput->nFrameGenHistoryCount = 0;
@@ -3484,6 +3497,7 @@ bool vulkan_remake_swapchain( void )
 	pOutput->ulFrameGenHistoryEpoch = 0;
 	pOutput->ulFrameGenFlowEpoch = 0;
 	pOutput->bFrameGenFlowValid = false;
+	pOutput->bFrameGenPrevFlowValid = false;
 	pOutput->bFrameGenHistoryValid = false;
 
 	bool bRet = vulkan_make_swapchain( pOutput );
@@ -3624,6 +3638,8 @@ bool vulkan_remake_output_images()
 		pLumaTex = nullptr;
 	for (auto& pFlowTex : pOutput->frameGenFlow)
 		pFlowTex = nullptr;
+	pOutput->frameGenMeta = nullptr;
+	pOutput->frameGenMlMask = nullptr;
 	pOutput->frameGenInterp = nullptr;
 	pOutput->nFrameGenHistoryIdx = 0;
 	pOutput->nFrameGenHistoryCount = 0;
@@ -3631,6 +3647,7 @@ bool vulkan_remake_output_images()
 	pOutput->ulFrameGenHistoryEpoch = 0;
 	pOutput->ulFrameGenFlowEpoch = 0;
 	pOutput->bFrameGenFlowValid = false;
+	pOutput->bFrameGenPrevFlowValid = false;
 	pOutput->bFrameGenHistoryValid = false;
 
 	if ( vulkan_defer_output_images() )
@@ -3750,15 +3767,20 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 
 	if ( g_output.frameGenHistory[0] != nullptr
 			&& g_output.frameGenHistory[1] != nullptr
+			&& g_output.frameGenHistory[2] != nullptr
 			&& g_output.frameGenLuma[0] != nullptr
 			&& g_output.frameGenLuma[1] != nullptr
+			&& g_output.frameGenLuma[2] != nullptr
 			&& g_output.frameGenLuma8[0] != nullptr
 			&& g_output.frameGenLuma8[1] != nullptr
+			&& g_output.frameGenLuma8[2] != nullptr
 			&& g_output.frameGenLuma16[0] != nullptr
 			&& g_output.frameGenLuma16[1] != nullptr
+			&& g_output.frameGenLuma16[2] != nullptr
 			&& g_output.frameGenFlow[0] != nullptr
 			&& g_output.frameGenFlow[1] != nullptr
 			&& g_output.frameGenMeta != nullptr
+			&& g_output.frameGenMlMask != nullptr
 			&& g_output.frameGenInterp != nullptr
 			&& width == g_output.frameGenHistory[0]->width()
 			&& height == g_output.frameGenHistory[0]->height()
@@ -3779,14 +3801,13 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	g_output.nFrameGenHistoryCount = 0;
 	g_output.bFrameGenHistoryValid = false;
 
-	for ( uint32_t i = 0; i < 2; i++ )
+	for ( uint32_t i = 0; i < 3; i++ )
 	{
 		g_output.frameGenHistory[i] = new CVulkanTexture();
 		if ( !g_output.frameGenHistory[i]->BInit( width, height, 1u, uFormat, createFlags, nullptr ) )
 		{
 			vk_log.errorf( "failed to create framegen history texture %u", i );
-			g_output.frameGenHistory[0] = nullptr;
-			g_output.frameGenHistory[1] = nullptr;
+			g_output.frameGenHistory[0] = g_output.frameGenHistory[1] = g_output.frameGenHistory[2] = nullptr;
 			return false;
 		}
 	}
@@ -3795,7 +3816,7 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	const uint32_t uLuma8H  = std::max( 1u, ( uFlowH + 1u ) / 2u );
 	const uint32_t uLuma16W = std::max( 1u, ( uLuma8W + 1u ) / 2u );
 	const uint32_t uLuma16H = std::max( 1u, ( uLuma8H + 1u ) / 2u );
-	for ( uint32_t i = 0; i < 2; i++ )
+	for ( uint32_t i = 0; i < 3; i++ )
 	{
 		g_output.frameGenLuma[i] = new CVulkanTexture();
 		g_output.frameGenLuma8[i] = new CVulkanTexture();
@@ -3805,9 +3826,9 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 		     !g_output.frameGenLuma16[i]->BInit( uLuma16W, uLuma16H, 1u, DRM_FORMAT_GR88, createFlags, nullptr ) )
 		{
 			vk_log.errorf( "failed to create framegen RG8 pyramid textures %u", i );
-			g_output.frameGenLuma[0] = g_output.frameGenLuma[1] = nullptr;
-			g_output.frameGenLuma8[0] = g_output.frameGenLuma8[1] = nullptr;
-			g_output.frameGenLuma16[0] = g_output.frameGenLuma16[1] = nullptr;
+			g_output.frameGenLuma[0] = g_output.frameGenLuma[1] = g_output.frameGenLuma[2] = nullptr;
+			g_output.frameGenLuma8[0] = g_output.frameGenLuma8[1] = g_output.frameGenLuma8[2] = nullptr;
+			g_output.frameGenLuma16[0] = g_output.frameGenLuma16[1] = g_output.frameGenLuma16[2] = nullptr;
 			return false;
 		}
 	}
@@ -3816,6 +3837,7 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	g_output.ulFrameGenHistoryEpoch = 0;
 	g_output.ulFrameGenFlowEpoch = 0;
 	g_output.bFrameGenFlowValid = false;
+	g_output.bFrameGenPrevFlowValid = false;
 	for ( uint32_t i = 0; i < 2; i++ )
 	{
 		g_output.frameGenFlow[i] = new CVulkanTexture();
@@ -3833,6 +3855,14 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	{
 		vk_log.errorf( "failed to create 1x1 framegen meta texture" );
 		g_output.frameGenMeta = nullptr;
+		return false;
+	}
+
+	g_output.frameGenMlMask = new CVulkanTexture();
+	if ( !g_output.frameGenMlMask->BInit( uLuma8W, uLuma8H, 1u, DRM_FORMAT_ABGR16161616F, createFlags, nullptr ) )
+	{
+		vk_log.errorf( "failed to create framegen ML mask texture (%ux%u)", uLuma8W, uLuma8H );
+		g_output.frameGenMlMask = nullptr;
 		return false;
 	}
 
@@ -4328,6 +4358,7 @@ static_assert( sizeof( FrameGenFlowPushData_t ) <= k_nFrameGenUboParityLimit, "F
 static_assert( sizeof( FrameGenPushData_t )     <= k_nFrameGenUboParityLimit, "FrameGenPushData_t exceeds 256-byte UBO slot" );
 
 std::atomic<float> g_flLastFrameGenFlowMs{ 0.0f };
+std::atomic<float> g_flLastFrameGenMlRefinerMs{ 0.0f };
 std::atomic<float> g_flLastFrameGenWarpMs{ 0.0f };
 
 struct RcasPushData_t
@@ -4650,30 +4681,70 @@ namespace
 					g_flLastFrameGenWarpMs.store( float( flAvgUs / 1000.0 ) );
 					if ( g_bFrameGenAutoBudget )
 					{
-						// Closed-loop hysteresis controller: downgrade if >3.5ms for 3 windows, upgrade if <2.0ms for 5 windows
-						static int s_nOverBudgetStreak = 0;
-						static int s_nHeadroomStreak = 0;
-						const float flTotalMs = g_flLastFrameGenFlowMs.load() + g_flLastFrameGenWarpMs.load();
-						if ( flTotalMs > 3.5f )
+						// 40% single-VBlank budget hysteresis controller: 4x -> 3x -> 2x -> ML Refiner -> Standard FP16 -> Lightweight Blend
+						static FgAutoBudgetController_t s_autoBudget{};
+						static bool s_bInitTier = false;
+						static FgQualityTier s_eMaxTier = FgQualityTier::STANDARD_FP16;
+						static int s_nMaxMult = 2;
+						if ( !s_bInitTier )
 						{
-							s_nHeadroomStreak = 0;
-							if ( ++s_nOverBudgetStreak >= 3 )
-							{
-								s_nOverBudgetStreak = 0;
-								if ( g_nFrameGenFlowDiv.load() < 4 )
-									g_nFrameGenFlowDiv.store( 4 );
-								else if ( g_eFrameGenMode.load() == GamescopeFrameGenMode::OPTICAL_FLOW )
-									g_eFrameGenMode.store( GamescopeFrameGenMode::BLEND );
-							}
+							s_bInitTier = true;
+							if ( g_bFrameGenMlTransformer.load() && g_device.supportsInt8DotProduct() )
+								s_eMaxTier = FgQualityTier::ML_TRANSFORMER;
+							else if ( g_bFrameGenMlUltra.load() && g_device.supportsInt8DotProduct() )
+								s_eMaxTier = FgQualityTier::ML_ULTRA;
+							else if ( g_bFrameGenMlRefiner.load() && g_device.supportsInt8DotProduct() )
+								s_eMaxTier = FgQualityTier::ML_REFINER;
+							else
+								s_eMaxTier = FgQualityTier::STANDARD_FP16;
+							s_nMaxMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
+							s_autoBudget.eCurrentTier = s_eMaxTier;
 						}
-						else if ( flTotalMs > 0.1f && flTotalMs < 2.0f )
+						const float flRefreshHz = ( g_nOutputRefresh > 1000 ) ? ( float( g_nOutputRefresh ) / 1000.0f ) : 60.0f;
+						const float flTargetFrameMs = 1000.0f / flRefreshHz;
+						const float flCombinedMs = g_flLastFrameGenFlowMs.load() + g_flLastFrameGenMlRefinerMs.load() + g_flLastFrameGenWarpMs.load();
+						int nCurMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
+						if ( s_autoBudget.UpdateWithMult( flCombinedMs, flTargetFrameMs, s_eMaxTier, s_nMaxMult, nCurMult ) )
 						{
-							s_nOverBudgetStreak = 0;
-							if ( ++s_nHeadroomStreak >= 5 && g_nFrameGenFlowDiv.load() > 2 )
+							g_nFrameGenMultiplier.store( nCurMult );
+							if ( s_autoBudget.eCurrentTier == FgQualityTier::ML_TRANSFORMER )
 							{
-								s_nHeadroomStreak = 0;
-								g_nFrameGenFlowDiv.store( 2 );
+								g_eFrameGenMode.store( GamescopeFrameGenMode::OPTICAL_FLOW );
+								g_bFrameGenMlRefiner.store( true );
+								g_bFrameGenMlUltra.store( true );
+								g_bFrameGenMlTransformer.store( true );
 							}
+							else if ( s_autoBudget.eCurrentTier == FgQualityTier::ML_ULTRA )
+							{
+								g_eFrameGenMode.store( GamescopeFrameGenMode::OPTICAL_FLOW );
+								g_bFrameGenMlRefiner.store( true );
+								g_bFrameGenMlUltra.store( true );
+								g_bFrameGenMlTransformer.store( false );
+							}
+							else if ( s_autoBudget.eCurrentTier == FgQualityTier::ML_REFINER )
+							{
+								g_eFrameGenMode.store( GamescopeFrameGenMode::OPTICAL_FLOW );
+								g_bFrameGenMlRefiner.store( true );
+								g_bFrameGenMlUltra.store( false );
+								g_bFrameGenMlTransformer.store( false );
+							}
+							else if ( s_autoBudget.eCurrentTier == FgQualityTier::STANDARD_FP16 )
+							{
+								g_bFrameGenMlRefiner.store( false );
+								g_bFrameGenMlUltra.store( false );
+								g_bFrameGenMlTransformer.store( false );
+								g_eFrameGenMode.store( GamescopeFrameGenMode::OPTICAL_FLOW );
+								g_nFrameGenFlowDiv.store( 4 );
+							}
+							else
+							{
+								g_bFrameGenMlRefiner.store( false );
+								g_bFrameGenMlUltra.store( false );
+								g_bFrameGenMlTransformer.store( false );
+								g_eFrameGenMode.store( GamescopeFrameGenMode::BLEND );
+							}
+							vk_log.infof( "FrameGen auto-budget -> %dx %s (gpu=%.2f ms, budget=%.2f ms)",
+								nCurMult, FgQualityTierName( s_autoBudget.eCurrentTier ), flCombinedMs, flTargetFrameMs * FgAutoBudgetController_t::kOverBudgetRatio );
 						}
 					}
 				}
@@ -4726,7 +4797,7 @@ namespace
 	struct FgPrepTiming_t
 	{
 		static constexpr uint32_t k_uSlots = 16;
-		static constexpr uint32_t k_uQueriesPerSlot = 4; // 0=start, 1=after luma, 2=after pyramid, 3=after flow
+		static constexpr uint32_t k_uQueriesPerSlot = 5; // 0=start, 1=after luma, 2=after pyramid, 3=after flow, 4=after ml_refiner
 		VkQueryPool pool = VK_NULL_HANDLE;
 		bool bInitialized = false;
 		double flPeriodNs = 0.0;
@@ -4738,6 +4809,7 @@ namespace
 			uint32_t uSlot;
 			uint64_t ulSeqNo;
 			bool bRanFlow;
+			bool bRanMlRefiner;
 		};
 		std::deque<Pending_t> pending;
 	};
@@ -4774,9 +4846,9 @@ namespace
 		while ( !t.pending.empty() && ulCompleted >= t.pending.front().ulSeqNo )
 		{
 			const FgPrepTiming_t::Pending_t p = t.pending.front();
-			uint64_t ulRes[ 4 ] = {};
+			uint64_t ulRes[ FgPrepTiming_t::k_uQueriesPerSlot ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults(
-				g_device.device(), t.pool, p.uSlot * 4, 4,
+				g_device.device(), t.pool, p.uSlot * FgPrepTiming_t::k_uQueriesPerSlot, FgPrepTiming_t::k_uQueriesPerSlot,
 				sizeof( ulRes ), ulRes, sizeof( uint64_t ),
 				VK_QUERY_RESULT_64_BIT );
 			if ( res == VK_SUCCESS )
@@ -4784,7 +4856,21 @@ namespace
 				const float flLumaMs = float( double( ( ulRes[ 1 ] - ulRes[ 0 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
 				const float flPyrMs  = float( double( ( ulRes[ 2 ] - ulRes[ 1 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 );
 				const float flFlowMs = p.bRanFlow ? float( double( ( ulRes[ 3 ] - ulRes[ 2 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 ) : -1.0f;
-				FgTelemetryRecordGpuPassMs( flLumaMs, flPyrMs, flFlowMs, -1.0f );
+				const float flMlMs   = p.bRanMlRefiner ? float( double( ( ulRes[ 4 ] - ulRes[ 3 ] ) & t.ulValidMask ) * t.flPeriodNs / 1e6 ) : -1.0f;
+				if ( flFlowMs >= 0.0f )
+					g_flLastFrameGenFlowMs.store( flFlowMs );
+				if ( flMlMs >= 0.0f )
+				{
+					g_flLastFrameGenMlRefinerMs.store( flMlMs );
+					auto &a = g_CompositeTiming.accum[ "framegen ml_refiner" ];
+					a.flTotalNs += double( flMlMs ) * 1e6;
+					a.uCount++;
+				}
+				else
+				{
+					g_flLastFrameGenMlRefinerMs.store( 0.0f );
+				}
+				FgTelemetryRecordGpuPassMs( flLumaMs, flPyrMs, flFlowMs, -1.0f, flMlMs );
 			}
 			t.pending.pop_front();
 		}
@@ -4792,7 +4878,7 @@ namespace
 
 	std::optional<uint32_t> FgPrepTimingBegin( CVulkanCmdBuffer *pCmdBuffer )
 	{
-		if ( !g_bFrameGenStats && !g_sFrameGenStatsJsonPath )
+		if ( !g_bFrameGenStats && !g_sFrameGenStatsJsonPath && !g_bFrameGenAutoBudget )
 			return std::nullopt;
 		if ( !FgPrepTimingInit() )
 			return std::nullopt;
@@ -4802,14 +4888,14 @@ namespace
 			return std::nullopt;
 		const uint32_t uSlot = t.uNextSlot;
 		t.uNextSlot = ( t.uNextSlot + 1 ) % FgPrepTiming_t::k_uSlots;
-		g_device.vk.CmdResetQueryPool( pCmdBuffer->rawBuffer(), t.pool, uSlot * 4, 4 );
-		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * 4 );
+		g_device.vk.CmdResetQueryPool( pCmdBuffer->rawBuffer(), t.pool, uSlot * FgPrepTiming_t::k_uQueriesPerSlot, FgPrepTiming_t::k_uQueriesPerSlot );
+		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, uSlot * FgPrepTiming_t::k_uQueriesPerSlot );
 		return uSlot;
 	}
 
 	void FgPrepTimingMark( CVulkanCmdBuffer *pCmdBuffer, uint32_t uSlot, uint32_t uIdx )
 	{
-		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_FgPrepTiming.pool, uSlot * 4 + uIdx );
+		g_device.vk.CmdWriteTimestamp( pCmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_FgPrepTiming.pool, uSlot * FgPrepTiming_t::k_uQueriesPerSlot + uIdx );
 	}
 
 	// Phase 1 zero-stall async RGBA16F flow readback (active ONLY when --frame-gen-csv or --frame-gen-stats-json is set).
@@ -4831,6 +4917,7 @@ namespace
 		};
 		Slot_t slots[ k_uSlots ]{};
 		uint32_t uNext = 0;
+		uint32_t uSampleSeed = 0;
 	};
 	FgFlowReadback_t g_FgFlowReadback;
 
@@ -4860,12 +4947,20 @@ namespace
 						: nullptr;
 					FgFlowFrameStats_t st = ComputeFgFlowStatsFromRgba16f(
 						reinterpret_cast<const uint16_t *>( s.mapped ),
-						size_t( s.w ) * size_t( s.h ),
+						s.w,
+						s.h,
 						0.25f,
 						g_fgParams.occl_safe_occl_thresh,
 						pMeta,
-						s.bHostCached );
+						s.bHostCached,
+						g_FgFlowReadback.uSampleSeed++ );
 					FgTelemetryRecordFlowStats( st );
+					if ( st.scene_cut_triggered || st.scene_cut_low_conf_triggered )
+					{
+						g_bFrameGenSceneCutPending.store( true );
+						g_output.bFrameGenFlowValid = false;
+						g_output.bFrameGenPrevFlowValid = false;
+					}
 				}
 			}
 		}
@@ -4873,7 +4968,7 @@ namespace
 
 	int FgFlowReadbackEnqueue( CVulkanCmdBuffer *pCmdBuffer, CVulkanTexture *pFlowTex, CVulkanTexture *pMetaTex )
 	{
-		if ( !g_sFrameGenCsvPath && !g_sFrameGenStatsJsonPath )
+		if ( !g_sFrameGenCsvPath && !g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OPTICAL_FLOW )
 			return -1;
 		if ( !pFlowTex )
 			return -1;
@@ -4999,6 +5094,542 @@ namespace
 		return int( uIdx );
 	}
 
+	// =========================================================================
+	// Level 4: Live 1/8-res INT8 DP4a Neural Mask Refiner (IntelMaskNet)
+	// Uses VK_KHR_shader_integer_dot_product (Vulkan 1.3 shaderIntegerDotProduct)
+	// with graceful fallback when unsupported or disabled.
+	// =========================================================================
+	struct FgMlRefinerGpu_t
+	{
+		bool bInitialized = false;
+		bool bReady = false;
+		bool bWarnedUnsupported = false;
+
+		VkShaderModule modPack = VK_NULL_HANDLE;
+		VkShaderModule modDp4a = VK_NULL_HANDLE;
+		VkShaderModule modNnDp4a = VK_NULL_HANDLE;
+
+		VkDescriptorSetLayout dslPack = VK_NULL_HANDLE;
+		VkDescriptorSetLayout dslDp4a = VK_NULL_HANDLE;
+		VkPipelineLayout plPack = VK_NULL_HANDLE;
+		VkPipelineLayout plDp4a = VK_NULL_HANDLE;
+		VkPipelineLayout plNnDp4a = VK_NULL_HANDLE;
+		VkPipeline pipePack = VK_NULL_HANDLE;
+		VkPipeline pipeDp4a = VK_NULL_HANDLE;
+		VkPipeline pipeNnDp4a = VK_NULL_HANDLE;
+
+		VkDescriptorPool descPool = VK_NULL_HANDLE;
+		VkDescriptorSet dsPack = VK_NULL_HANDLE;
+		std::array<VkDescriptorSet, kFgMlNumLayers> dsLayers{};
+		VkDescriptorSet dsFlowPack = VK_NULL_HANDLE;
+		std::array<VkDescriptorSet, kFgFlowRefineNumLayers> dsFlowLayers{};
+		VkSampler linearSampler = VK_NULL_HANDLE;
+
+		struct Buf_t
+		{
+			VkBuffer buf = VK_NULL_HANDLE;
+			VkDeviceMemory mem = VK_NULL_HANDLE;
+			VkDeviceSize size = 0;
+		};
+		Buf_t weightsBuf{};
+		Buf_t paramsBuf{};
+		Buf_t actBufA{};
+		Buf_t actBufB{};
+		Buf_t skipBuf0{};
+		Buf_t flowWeightsBuf{};
+		Buf_t flowParamsBuf{};
+		Buf_t flowActBufA{};
+		Buf_t flowActBufB{};
+		uint32_t uAllocW = 0;
+		uint32_t uAllocH = 0;
+		uint32_t uFlowAllocW = 0;
+		uint32_t uFlowAllocH = 0;
+		VkImageView lastMaskView = VK_NULL_HANDLE;
+		VkImageView lastFlowView = VK_NULL_HANDLE;
+
+		static bool CreateStorageBuf( Buf_t &out, VkDeviceSize bytes, const void *pInitData )
+		{
+			if ( out.buf != VK_NULL_HANDLE ) { g_device.vk.DestroyBuffer( g_device.device(), out.buf, nullptr ); out.buf = VK_NULL_HANDLE; }
+			if ( out.mem != VK_NULL_HANDLE ) { g_device.vk.FreeMemory( g_device.device(), out.mem, nullptr ); out.mem = VK_NULL_HANDLE; }
+			out.size = 0;
+
+			VkBufferCreateInfo bci = {
+				.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				.size = bytes,
+				.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			};
+			if ( g_device.vk.CreateBuffer( g_device.device(), &bci, nullptr, &out.buf ) != VK_SUCCESS )
+				return false;
+
+			VkMemoryRequirements req{};
+			g_device.vk.GetBufferMemoryRequirements( g_device.device(), out.buf, &req );
+			const VkMemoryPropertyFlags wantProps = pInitData
+				? ( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT )
+				: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			uint32_t memType = g_device.findMemoryType( wantProps, req.memoryTypeBits );
+			if ( memType == ~0u )
+				memType = g_device.findMemoryType( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, req.memoryTypeBits );
+			if ( memType == ~0u )
+				return false;
+
+			VkMemoryAllocateInfo mai = {
+				.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+				.allocationSize = req.size,
+				.memoryTypeIndex = memType,
+			};
+			if ( g_device.vk.AllocateMemory( g_device.device(), &mai, nullptr, &out.mem ) != VK_SUCCESS )
+				return false;
+			if ( g_device.vk.BindBufferMemory( g_device.device(), out.buf, out.mem, 0 ) != VK_SUCCESS )
+				return false;
+			if ( pInitData )
+			{
+				void *mapped = nullptr;
+				if ( g_device.vk.MapMemory( g_device.device(), out.mem, 0, bytes, 0, &mapped ) != VK_SUCCESS )
+					return false;
+				std::memcpy( mapped, pInitData, size_t( bytes ) );
+				g_device.vk.UnmapMemory( g_device.device(), out.mem );
+			}
+			out.size = bytes;
+			return true;
+		}
+
+		bool EnsureInit()
+		{
+			if ( bInitialized )
+				return bReady;
+			bInitialized = true;
+
+			if ( !g_device.supportsInt8DotProduct() )
+			{
+				if ( !bWarnedUnsupported )
+				{
+					bWarnedUnsupported = true;
+					vk_log.infof( "FrameGen ML Refiner requested but GPU lacks VK_KHR_shader_integer_dot_product (DP4a); falling back to standard FP16 warp." );
+				}
+				return false;
+			}
+
+			auto makeMod = []( const uint32_t *code, size_t bytes, VkShaderModule &out ) -> bool {
+				VkShaderModuleCreateInfo ci = {
+					.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+					.codeSize = bytes,
+					.pCode = code,
+				};
+				return g_device.vk.CreateShaderModule( g_device.device(), &ci, nullptr, &out ) == VK_SUCCESS;
+			};
+
+			if ( !makeMod( cs_framegen_mask_pack, sizeof( cs_framegen_mask_pack ), modPack ) ||
+			     !makeMod( cs_framegen_mask_dp4a, sizeof( cs_framegen_mask_dp4a ), modDp4a ) ||
+			     !makeMod( cs_framegen_nn_dp4a,   sizeof( cs_framegen_nn_dp4a ),   modNnDp4a ) )
+			{
+				vk_log.errorf( "FrameGen ML Refiner: failed to create SPIR-V shader modules" );
+				return false;
+			}
+
+			VkDescriptorSetLayoutBinding packBindings[ 4 ] = {
+				{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+			};
+			VkDescriptorSetLayoutCreateInfo dslPackCi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				.bindingCount = 4,
+				.pBindings = packBindings,
+			};
+			if ( g_device.vk.CreateDescriptorSetLayout( g_device.device(), &dslPackCi, nullptr, &dslPack ) != VK_SUCCESS )
+				return false;
+
+			VkDescriptorSetLayoutBinding dp4aBindings[ 6 ] = {
+				{ 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+				{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+			};
+			VkDescriptorSetLayoutCreateInfo dslDp4aCi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				.bindingCount = 6,
+				.pBindings = dp4aBindings,
+			};
+			if ( g_device.vk.CreateDescriptorSetLayout( g_device.device(), &dslDp4aCi, nullptr, &dslDp4a ) != VK_SUCCESS )
+				return false;
+
+			VkPushConstantRange packPc = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( FgMlPackPush_t ) };
+			VkPipelineLayoutCreateInfo plPackCi = {
+				.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				.setLayoutCount = 1,
+				.pSetLayouts = &dslPack,
+				.pushConstantRangeCount = 1,
+				.pPushConstantRanges = &packPc,
+			};
+			if ( g_device.vk.CreatePipelineLayout( g_device.device(), &plPackCi, nullptr, &plPack ) != VK_SUCCESS )
+				return false;
+
+			VkPushConstantRange dp4aPc = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( FgMlDp4aPush_t ) };
+			VkPipelineLayoutCreateInfo plDp4aCi = {
+				.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				.setLayoutCount = 1,
+				.pSetLayouts = &dslDp4a,
+				.pushConstantRangeCount = 1,
+				.pPushConstantRanges = &dp4aPc,
+			};
+			if ( g_device.vk.CreatePipelineLayout( g_device.device(), &plDp4aCi, nullptr, &plDp4a ) != VK_SUCCESS )
+				return false;
+
+			VkPushConstantRange nnDp4aPc = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( FgNnDp4aPush_t ) };
+			VkPipelineLayoutCreateInfo plNnDp4aCi = {
+				.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				.setLayoutCount = 1,
+				.pSetLayouts = &dslDp4a,
+				.pushConstantRangeCount = 1,
+				.pPushConstantRanges = &nnDp4aPc,
+			};
+			if ( g_device.vk.CreatePipelineLayout( g_device.device(), &plNnDp4aCi, nullptr, &plNnDp4a ) != VK_SUCCESS )
+				return false;
+
+			VkComputePipelineCreateInfo cpCis[ 3 ] = {
+				{
+					.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+					.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = modPack, .pName = "main" },
+					.layout = plPack,
+				},
+				{
+					.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+					.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = modDp4a, .pName = "main" },
+					.layout = plDp4a,
+				},
+				{
+					.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+					.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = modNnDp4a, .pName = "main" },
+					.layout = plNnDp4a,
+				},
+			};
+			VkPipeline pipes[ 3 ] = {};
+			if ( g_device.vk.CreateComputePipelines( g_device.device(), VK_NULL_HANDLE, 3, cpCis, nullptr, pipes ) != VK_SUCCESS )
+				return false;
+			pipePack   = pipes[ 0 ];
+			pipeDp4a   = pipes[ 1 ];
+			pipeNnDp4a = pipes[ 2 ];
+
+			VkSamplerCreateInfo sci = {
+				.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+				.magFilter = VK_FILTER_LINEAR,
+				.minFilter = VK_FILTER_LINEAR,
+				.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+				.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+				.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+				.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			};
+			if ( g_device.vk.CreateSampler( g_device.device(), &sci, nullptr, &linearSampler ) != VK_SUCCESS )
+				return false;
+
+			VkDescriptorPoolSize poolSizes[ 3 ] = {
+				{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 },
+				{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         64 },
+				{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          16 },
+			};
+			VkDescriptorPoolCreateInfo dpCi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+				.maxSets = 2 + kFgMlNumLayers + kFgFlowRefineNumLayers,
+				.poolSizeCount = 3,
+				.pPoolSizes = poolSizes,
+			};
+			if ( g_device.vk.CreateDescriptorPool( g_device.device(), &dpCi, nullptr, &descPool ) != VK_SUCCESS )
+				return false;
+
+			VkDescriptorSetAllocateInfo dsPackAi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = descPool,
+				.descriptorSetCount = 1,
+				.pSetLayouts = &dslPack,
+			};
+			if ( g_device.vk.AllocateDescriptorSets( g_device.device(), &dsPackAi, &dsPack ) != VK_SUCCESS )
+				return false;
+
+			std::array<VkDescriptorSetLayout, kFgMlNumLayers> layerLayouts;
+			layerLayouts.fill( dslDp4a );
+			VkDescriptorSetAllocateInfo dsLayersAi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = descPool,
+				.descriptorSetCount = kFgMlNumLayers,
+				.pSetLayouts = layerLayouts.data(),
+			};
+			if ( g_device.vk.AllocateDescriptorSets( g_device.device(), &dsLayersAi, dsLayers.data() ) != VK_SUCCESS )
+				return false;
+
+			FgMlRefinerWeights_t w = BuildDefaultIntelMaskNetWeights();
+			if ( g_sFrameGenMlWeightsDir && g_sFrameGenMlWeightsDir[ 0 ] )
+			{
+				std::string err;
+				if ( LoadIntelMaskNetWeightsFromDir( g_sFrameGenMlWeightsDir, w, &err ) )
+					vk_log.infof( "FrameGen ML Refiner: loaded INT8 weights from %s", g_sFrameGenMlWeightsDir );
+				else
+					vk_log.errorf( "FrameGen ML Refiner: failed to load weights from %s (%s); using embedded defaults", g_sFrameGenMlWeightsDir, err.c_str() );
+			}
+
+			if ( g_device.vk.AllocateDescriptorSets( g_device.device(), &dsPackAi, &dsFlowPack ) != VK_SUCCESS )
+				return false;
+			std::array<VkDescriptorSetLayout, kFgFlowRefineNumLayers> flowLayouts;
+			flowLayouts.fill( dslDp4a );
+			VkDescriptorSetAllocateInfo dsFlowAi = {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = descPool,
+				.descriptorSetCount = kFgFlowRefineNumLayers,
+				.pSetLayouts = flowLayouts.data(),
+			};
+			if ( g_device.vk.AllocateDescriptorSets( g_device.device(), &dsFlowAi, dsFlowLayers.data() ) != VK_SUCCESS )
+				return false;
+
+			FgFlowRefineWeights_t fw = BuildTrainedFlowRefineWeights();
+			if ( !CreateStorageBuf( weightsBuf,     w.weights.size() * sizeof( int32_t ),  w.weights.data() ) ||
+			     !CreateStorageBuf( paramsBuf,      w.params.size() * sizeof( float ),     w.params.data() ) ||
+			     !CreateStorageBuf( flowWeightsBuf, fw.weights.size() * sizeof( int32_t ), fw.weights.data() ) ||
+			     !CreateStorageBuf( flowParamsBuf,  fw.params.size() * sizeof( float ),    fw.params.data() ) )
+				return false;
+
+			vk_log.infof( "FrameGen ML Refiner (IntelMaskNet 1/8-res + IntelFlowRefineNet 1/4-res INT8 DP4a) initialized (%s mask weights, QAT flow weights)",
+				w.bLoadedFromDisk ? "custom" : "embedded default" );
+			bReady = true;
+			return true;
+		}
+
+		bool EnsureBuffers( uint32_t uW, uint32_t uH, VkImageView maskView )
+		{
+			const bool bNeedResize = ( uAllocW != uW || uAllocH != uH || actBufA.buf == VK_NULL_HANDLE );
+			if ( bNeedResize )
+			{
+				const VkDeviceSize actBytes = VkDeviceSize( uW ) * VkDeviceSize( uH ) * VkDeviceSize( kFgMlMaxCh4 ) * sizeof( int32_t );
+				if ( !CreateStorageBuf( actBufA,  actBytes, nullptr ) ||
+				     !CreateStorageBuf( actBufB,  actBytes, nullptr ) ||
+				     !CreateStorageBuf( skipBuf0, actBytes, nullptr ) )
+					return false;
+				uAllocW = uW;
+				uAllocH = uH;
+				lastMaskView = VK_NULL_HANDLE;
+			}
+			if ( lastMaskView != maskView )
+			{
+				const VkBuffer inBufs[ kFgMlNumLayers ]  = { actBufA.buf, skipBuf0.buf, actBufA.buf, actBufB.buf, actBufA.buf };
+				const VkBuffer outBufs[ kFgMlNumLayers ] = { skipBuf0.buf, actBufA.buf, actBufB.buf, actBufA.buf, actBufB.buf };
+				VkDescriptorImageInfo maskInfo = { VK_NULL_HANDLE, maskView, VK_IMAGE_LAYOUT_GENERAL };
+				VkDescriptorBufferInfo wInfo = { weightsBuf.buf, 0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo pInfo = { paramsBuf.buf,  0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo sInfo = { skipBuf0.buf,   0, VK_WHOLE_SIZE };
+
+				for ( uint32_t li = 0; li < kFgMlNumLayers; li++ )
+				{
+					VkDescriptorBufferInfo inInfo  = { inBufs[ li ],  0, VK_WHOLE_SIZE };
+					VkDescriptorBufferInfo outInfo = { outBufs[ li ], 0, VK_WHOLE_SIZE };
+					VkWriteDescriptorSet writes[ 6 ] = {
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &inInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &outInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &wInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &pInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsLayers[ li ], .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &maskInfo },
+					};
+					g_device.vk.UpdateDescriptorSets( g_device.device(), 6, writes, 0, nullptr );
+				}
+				lastMaskView = maskView;
+			}
+			return true;
+		}
+
+		bool Dispatch(
+			CVulkanCmdBuffer *pCmd,
+			CVulkanTexture *pLuma8Prev,
+			CVulkanTexture *pLuma8Curr,
+			CVulkanTexture *pFlowTex,
+			CVulkanTexture *pDstMask,
+			uint32_t uFullW,
+			uint32_t uFullH )
+		{
+			if ( !pLuma8Prev || !pLuma8Curr || !pFlowTex || !pDstMask )
+				return false;
+			if ( !EnsureInit() )
+				return false;
+			const uint32_t uW = pDstMask->width();
+			const uint32_t uH = pDstMask->height();
+			if ( uW == 0 || uH == 0 || !EnsureBuffers( uW, uH, pDstMask->linearView() ) )
+				return false;
+
+			VkDescriptorImageInfo img0 = { linearSampler, pLuma8Prev->linearView(), VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorImageInfo img1 = { linearSampler, pLuma8Curr->linearView(), VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorImageInfo img2 = { linearSampler, pFlowTex->linearView(),   VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorBufferInfo outActInfo = { actBufA.buf, 0, VK_WHOLE_SIZE };
+			VkWriteDescriptorSet packWrites[ 4 ] = {
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsPack, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img0 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsPack, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img1 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsPack, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img2 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsPack, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         .pBufferInfo = &outActInfo },
+			};
+			g_device.vk.UpdateDescriptorSets( g_device.device(), 4, packWrites, 0, nullptr );
+
+			VkCommandBuffer cb = pCmd->rawBuffer();
+			VkMemoryBarrier memBar = {
+				.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			};
+			auto barrier = [&]() {
+				g_device.vk.CmdPipelineBarrier( cb,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					0, 1, &memBar, 0, nullptr, 0, nullptr );
+			};
+
+			const uint32_t gx = div_roundup( uW, 8u );
+			const uint32_t gy = div_roundup( uH, 8u );
+
+			barrier();
+
+			FgMlPackPush_t packPush{ uW, uH, uFullW, uFullH };
+			g_device.vk.CmdBindPipeline( cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipePack );
+			g_device.vk.CmdBindDescriptorSets( cb, VK_PIPELINE_BIND_POINT_COMPUTE, plPack, 0, 1, &dsPack, 0, nullptr );
+			g_device.vk.CmdPushConstants( cb, plPack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( packPush ), &packPush );
+			g_device.vk.CmdDispatch( cb, gx, gy, 1 );
+			barrier();
+
+			g_device.vk.CmdBindPipeline( cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDp4a );
+			for ( uint32_t li = 0; li < kFgMlNumLayers; li++ )
+			{
+				const FgMlLayerDesc_t &L = kFgIntelMaskNetLayers[ li ];
+				FgMlDp4aPush_t push{
+					uW, uH, L.inCh4, L.outCh4, L.wOff, L.sOff, L.bOff, L.actMode,
+					L.inScale, L.outInvScale, L.skipScale, 0u
+				};
+				g_device.vk.CmdBindDescriptorSets( cb, VK_PIPELINE_BIND_POINT_COMPUTE, plDp4a, 0, 1, &dsLayers[ li ], 0, nullptr );
+				g_device.vk.CmdPushConstants( cb, plDp4a, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+				g_device.vk.CmdDispatch( cb, gx, gy, 1 );
+				if ( li + 1u < kFgMlNumLayers )
+					barrier();
+			}
+			return true;
+		}
+
+		// 1/4-res IntelFlowRefineNet (cs_framegen_nn_dp4a.comp, ML_ULTRA tier):
+		// Predicts sub-pixel flow residuals (dFlow.xy) + disocclusion boost in-place on pFlowTex.
+		bool DispatchFlowRefine(
+			CVulkanCmdBuffer *pCmd,
+			CVulkanTexture *pLumaPrev,
+			CVulkanTexture *pLumaCurr,
+			CVulkanTexture *pFlowTex,
+			uint32_t uFullW,
+			uint32_t uFullH,
+			bool bRunTransformerAttn = false )
+		{
+			if ( !pLumaPrev || !pLumaCurr || !pFlowTex || !EnsureInit() )
+				return false;
+			const uint32_t uW = pFlowTex->width();
+			const uint32_t uH = pFlowTex->height();
+			if ( uW == 0 || uH == 0 )
+				return false;
+
+			if ( uFlowAllocW != uW || uFlowAllocH != uH || flowActBufA.buf == VK_NULL_HANDLE )
+			{
+				const VkDeviceSize actBytes = VkDeviceSize( uW ) * VkDeviceSize( uH ) * VkDeviceSize( kFgFlowRefineMaxCh4 ) * sizeof( int32_t );
+				if ( !CreateStorageBuf( flowActBufA, actBytes, nullptr ) ||
+				     !CreateStorageBuf( flowActBufB, actBytes, nullptr ) )
+					return false;
+				uFlowAllocW = uW;
+				uFlowAllocH = uH;
+				lastFlowView = VK_NULL_HANDLE;
+			}
+
+			VkImageView flowView = pFlowTex->linearView();
+			if ( lastFlowView != flowView )
+			{
+				const VkBuffer inBufs[ kFgFlowRefineNumLayers ]  = { flowActBufA.buf, flowActBufB.buf, flowActBufA.buf };
+				const VkBuffer outBufs[ kFgFlowRefineNumLayers ] = { flowActBufB.buf, flowActBufA.buf, flowActBufB.buf };
+				VkDescriptorImageInfo flowImgInfo = { VK_NULL_HANDLE, flowView, VK_IMAGE_LAYOUT_GENERAL };
+				VkDescriptorBufferInfo wInfo = { flowWeightsBuf.buf, 0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo pInfo = { flowParamsBuf.buf,  0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo sInfo = { flowActBufB.buf,    0, VK_WHOLE_SIZE };
+				for ( uint32_t li = 0; li < kFgFlowRefineNumLayers; li++ )
+				{
+					VkDescriptorBufferInfo inInfo  = { inBufs[ li ],  0, VK_WHOLE_SIZE };
+					VkDescriptorBufferInfo outInfo = { outBufs[ li ], 0, VK_WHOLE_SIZE };
+					VkWriteDescriptorSet writes[ 6 ] = {
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &inInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &outInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &wInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &pInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sInfo },
+						{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowLayers[ li ], .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &flowImgInfo },
+					};
+					g_device.vk.UpdateDescriptorSets( g_device.device(), 6, writes, 0, nullptr );
+				}
+				lastFlowView = flowView;
+			}
+
+			VkDescriptorImageInfo img0 = { linearSampler, pLumaPrev->linearView(), VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorImageInfo img1 = { linearSampler, pLumaCurr->linearView(), VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorImageInfo img2 = { linearSampler, flowView,                VK_IMAGE_LAYOUT_GENERAL };
+			VkDescriptorBufferInfo outActInfo = { flowActBufA.buf, 0, VK_WHOLE_SIZE };
+			VkWriteDescriptorSet packWrites[ 4 ] = {
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowPack, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img0 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowPack, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img1 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowPack, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img2 },
+				{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsFlowPack, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         .pBufferInfo = &outActInfo },
+			};
+			g_device.vk.UpdateDescriptorSets( g_device.device(), 4, packWrites, 0, nullptr );
+
+			VkCommandBuffer cb = pCmd->rawBuffer();
+			VkMemoryBarrier memBar = {
+				.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			};
+			auto barrier = [&]() {
+				g_device.vk.CmdPipelineBarrier( cb,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					0, 1, &memBar, 0, nullptr, 0, nullptr );
+			};
+
+			const uint32_t gx = div_roundup( uW, 8u );
+			const uint32_t gy = div_roundup( uH, 8u );
+			barrier();
+
+			FgMlPackPush_t packPush{ uW, uH, uFullW, uFullH };
+			g_device.vk.CmdBindPipeline( cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipePack );
+			g_device.vk.CmdBindDescriptorSets( cb, VK_PIPELINE_BIND_POINT_COMPUTE, plPack, 0, 1, &dsFlowPack, 0, nullptr );
+			g_device.vk.CmdPushConstants( cb, plPack, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( packPush ), &packPush );
+			g_device.vk.CmdDispatch( cb, gx, gy, 1 );
+			barrier();
+
+			g_device.vk.CmdBindPipeline( cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNnDp4a );
+			for ( uint32_t li = 0; li < kFgFlowRefineNumLayers; li++ )
+			{
+				const auto &L = kFgFlowRefineLayers[ li ];
+				FgNnDp4aPush_t push{
+					uW, uH, uW, uH, L.inCh4, L.outCh, 1u, L.actMode,
+					L.inScale, L.outInvScale, L.wOff, L.sOff, L.bOff
+				};
+				g_device.vk.CmdBindDescriptorSets( cb, VK_PIPELINE_BIND_POINT_COMPUTE, plNnDp4a, 0, 1, &dsFlowLayers[ li ], 0, nullptr );
+				g_device.vk.CmdPushConstants( cb, plNnDp4a, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+				g_device.vk.CmdDispatch( cb, gx, gy, 1 );
+				if ( li + 1u < kFgFlowRefineNumLayers )
+					barrier();
+			}
+			if ( bRunTransformerAttn )
+			{
+				barrier();
+				// Mode 4 (ML_TRANSFORMER): 7x7 non-local self-attention over packed 16-ch INT8 features in flowActBufA
+				FgNnDp4aPush_t attnPush{
+					uW, uH, uW, uH, kFgFlowRefineMaxCh4, 4u, 1u, 4u,
+					kFgMlRelu6Scale, 1.0f, 0u, 0u, 0u
+				};
+				g_device.vk.CmdBindDescriptorSets( cb, VK_PIPELINE_BIND_POINT_COMPUTE, plNnDp4a, 0, 1, &dsFlowLayers[ 2 ], 0, nullptr );
+				g_device.vk.CmdPushConstants( cb, plNnDp4a, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( attnPush ), &attnPush );
+				g_device.vk.CmdDispatch( cb, gx, gy, 1 );
+			}
+			return true;
+		}
+	};
+	FgMlRefinerGpu_t g_FgMlRefiner;
+
+
 
 }
 
@@ -5101,7 +5732,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				if ( frameInfo->layers.get( 0 ).acquirePoint )
 					prepCmd->AddDependency( frameInfo->layers.get( 0 ).acquirePoint->GetTimeline()->ToVkSemaphore(), frameInfo->layers.get( 0 ).acquirePoint->GetPoint() );
 
-				const uint32_t uNextIdx = ( g_output.nFrameGenHistoryCount == 0 ) ? 0u : ( g_output.nFrameGenHistoryIdx ^ 1u );
+				const uint32_t uNextIdx = ( g_output.nFrameGenHistoryCount == 0 ) ? 0u : ( ( g_output.nFrameGenHistoryIdx + 1u ) % 3u );
 				auto dstHistory = g_output.frameGenHistory[ uNextIdx ];
 
 				if ( pGameTex->format() == dstHistory->format() )
@@ -5149,15 +5780,16 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 				g_output.nFrameGenHistoryIdx = uNextIdx;
 				g_output.ulFrameGenHistoryEpoch++;
-				if ( g_output.nFrameGenHistoryCount < 2 )
+				if ( g_output.nFrameGenHistoryCount < 3 )
 					g_output.nFrameGenHistoryCount++;
 				g_output.bFrameGenHistoryValid = true;
 
 				const bool bEmitMidpointNow = frameInfo->bFrameGenNewRealFrame && g_output.nFrameGenHistoryCount >= 2 && frameInfo->flFrameGenAlpha < 0.99f;
 				const uint32_t uShaderMode = uint32_t( frameInfo->eFrameGenMode );
 				const bool bNeedsFlow = bEmitMidpointNow && ( ( uShaderMode == uint32_t( GamescopeFrameGenMode::OPTICAL_FLOW ) ) || ( uDebugMode != 0u ) );
-				const uint32_t uCurrIdx = g_output.nFrameGenHistoryIdx;
-				const uint32_t uPrevIdx = uCurrIdx ^ 1u;
+				const uint32_t uCurrIdx  = g_output.nFrameGenHistoryIdx;
+				const uint32_t uPrevIdx  = ( uCurrIdx + 2u ) % 3u;
+				const uint32_t uPrev2Idx = ( uCurrIdx + 1u ) % 3u;
 
 				// Pass 1B (Flow) runs inside prepCmd on the GPU timeline immediately!
 				if ( bNeedsFlow )
@@ -5183,30 +5815,88 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					prepCmd->dispatch( div_roundup( uFlowW, 8 ), div_roundup( uFlowH, 8 ) );
 					prepCmd->bindAuxTarget( nullptr );
 
+					g_output.bFrameGenPrevFlowValid = g_output.bFrameGenFlowValid;
 					g_output.nFrameGenFlowIdx = uDstFlowIdx;
 					g_output.ulFrameGenFlowEpoch = g_output.ulFrameGenHistoryEpoch;
 					g_output.bFrameGenFlowValid = true;
+					g_uFrameGenPass1Dispatches.fetch_add( 1, std::memory_order_relaxed );
 				}
 
 				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 3 );
+				bool bRanMlRefiner = false;
+				if ( bNeedsFlow && ( g_bFrameGenMlUltra.load() || g_bFrameGenMlTransformer.load() ) )
+				{
+					bRanMlRefiner |= g_FgMlRefiner.DispatchFlowRefine(
+						prepCmd.get(),
+						g_output.frameGenLuma[ uPrevIdx ].get(),
+						g_output.frameGenLuma[ uCurrIdx ].get(),
+						g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ].get(),
+						uGameW, uGameH, g_bFrameGenMlTransformer.load() );
+				}
+				if ( bNeedsFlow && g_bFrameGenMlRefiner.load() && g_output.frameGenMlMask != nullptr )
+				{
+					bRanMlRefiner |= g_FgMlRefiner.Dispatch(
+						prepCmd.get(),
+						g_output.frameGenLuma8[ uPrevIdx ].get(),
+						g_output.frameGenLuma8[ uCurrIdx ].get(),
+						g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ].get(),
+						g_output.frameGenMlMask.get(),
+						uGameW, uGameH );
+				}
+				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 4 );
 				int nFlowRbSlot = bNeedsFlow ? FgFlowReadbackEnqueue( prepCmd.get(), g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ].get(), g_output.frameGenMeta.get() ) : -1;
 				// Submit prepCmd immediately (auto-chains on CVulkanDevice's GPU timeline semaphore with zero CPU stall!)
 				const uint64_t ulPrepSeq = g_device.submit( std::move( prepCmd ) );
-				if ( oFgPrepSlot ) g_FgPrepTiming.pending.push_back( { *oFgPrepSlot, ulPrepSeq, bNeedsFlow } );
+				if ( oFgPrepSlot ) g_FgPrepTiming.pending.push_back( { *oFgPrepSlot, ulPrepSeq, bNeedsFlow, bRanMlRefiner } );
 				if ( nFlowRbSlot >= 0 ) { g_FgFlowReadback.slots[ nFlowRbSlot ].ulSeqNo = ulPrepSeq; g_FgFlowReadback.slots[ nFlowRbSlot ].bInFlight = true; }
 
 				// Pass 2 (Warp at GAME resolution -> frameGenInterp), then feed into native FSR/NIS/SGSR + Overlays!
 				if ( bEmitMidpointNow )
 				{
+					// Ensure prepCmd's history copy + optical-flow + ML mask writes are 100% cache-visible before Pass 2 warp
+					VkMemoryBarrier fgPrepBarrier = {
+						.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+						.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+						.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+					};
+					g_device.vk.CmdPipelineBarrier( cmdBuffer->rawBuffer(),
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						0, 1, &fgPrepBarrier, 0, nullptr, 0, nullptr );
 					cmdBuffer->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN ) );
 					cmdBuffer->bindTarget( g_output.frameGenInterp );
 					cmdBuffer->bindTexture( 0, g_output.frameGenHistory[ uPrevIdx ] ); cmdBuffer->setTextureSrgb( 0, true ); cmdBuffer->setSamplerUnnormalized( 0, false ); cmdBuffer->setSamplerNearest( 0, false );
 					cmdBuffer->bindTexture( 1, g_output.frameGenHistory[ uCurrIdx ] ); cmdBuffer->setTextureSrgb( 1, true ); cmdBuffer->setSamplerUnnormalized( 1, false ); cmdBuffer->setSamplerNearest( 1, false );
 					cmdBuffer->bindTexture( 2, g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ] ); cmdBuffer->setTextureSrgb( 2, false ); cmdBuffer->setSamplerUnnormalized( 2, false ); cmdBuffer->setSamplerNearest( 2, false );
-					for ( uint32_t i = 3; i < VKR_SAMPLER_SLOTS; i++ ) cmdBuffer->bindTexture( i, nullptr );
+					if ( bRanMlRefiner )
+					{
+						cmdBuffer->bindTexture( 3, g_output.frameGenMlMask ); cmdBuffer->setTextureSrgb( 3, false ); cmdBuffer->setSamplerUnnormalized( 3, false ); cmdBuffer->setSamplerNearest( 3, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 3, nullptr );
+					}
+					if ( g_output.bFrameGenPrevFlowValid )
+					{
+						cmdBuffer->bindTexture( 4, g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ^ 1u ] ); cmdBuffer->setTextureSrgb( 4, false ); cmdBuffer->setSamplerUnnormalized( 4, false ); cmdBuffer->setSamplerNearest( 4, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 4, nullptr );
+					}
+					if ( g_output.nFrameGenHistoryCount >= 3 && g_output.bFrameGenPrevFlowValid )
+					{
+						cmdBuffer->bindTexture( 5, g_output.frameGenHistory[ uPrev2Idx ] ); cmdBuffer->setTextureSrgb( 5, true ); cmdBuffer->setSamplerUnnormalized( 5, false ); cmdBuffer->setSamplerNearest( 5, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 5, nullptr );
+					}
+					for ( uint32_t i = 6; i < VKR_SAMPLER_SLOTS; i++ ) cmdBuffer->bindTexture( i, nullptr );
 					// Sharpness = 0.0 here because Gamescope's native FSR+RCAS / NIS / SGSR sharpens identically after warp!
 					cmdBuffer->uploadConstants<FrameGenPushData_t>( uGameW, uGameH, uShaderMode, frameInfo->flFrameGenAlpha, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uDebugMode, 0.0f, g_flLastFrameGenFlowMs.load(), g_flLastFrameGenWarpMs.load() );
 					cmdBuffer->dispatch( div_roundup( uGameW, 8 ), div_roundup( uGameH, 8 ) );
+					g_uFrameGenPass2Dispatches.fetch_add( 1, std::memory_order_relaxed );
 					if ( oTimingSlot )
 						CompositeTimingMid( cmdBuffer.get(), *oTimingSlot );
 					localFrameInfo.layers.get( 0 ).tex = g_output.frameGenInterp;
@@ -5215,8 +5905,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 			}
 			else if ( g_output.bFrameGenHistoryValid )
 			{
-				const uint32_t uCurrIdx = g_output.nFrameGenHistoryIdx;
-				const uint32_t uPrevIdx = ( g_output.nFrameGenHistoryCount >= 2 ) ? ( uCurrIdx ^ 1u ) : uCurrIdx;
+				const uint32_t uCurrIdx  = g_output.nFrameGenHistoryIdx;
+				const uint32_t uPrevIdx  = ( g_output.nFrameGenHistoryCount >= 2 ) ? ( ( uCurrIdx + 2u ) % 3u ) : uCurrIdx;
+				const uint32_t uPrev2Idx = ( g_output.nFrameGenHistoryCount >= 3 ) ? ( ( uCurrIdx + 1u ) % 3u ) : uPrevIdx;
 				if ( frameInfo->flFrameGenAlpha >= 0.99f || g_output.nFrameGenHistoryCount < 2 )
 				{
 					// Monotonic real anchor frame N+1: ZERO flow, ZERO warp — straight into native FSR/RCAS + live overlays!
@@ -5231,9 +5922,34 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					cmdBuffer->bindTexture( 0, g_output.frameGenHistory[ uPrevIdx ] ); cmdBuffer->setTextureSrgb( 0, true ); cmdBuffer->setSamplerUnnormalized( 0, false ); cmdBuffer->setSamplerNearest( 0, false );
 					cmdBuffer->bindTexture( 1, g_output.frameGenHistory[ uCurrIdx ] ); cmdBuffer->setTextureSrgb( 1, true ); cmdBuffer->setSamplerUnnormalized( 1, false ); cmdBuffer->setSamplerNearest( 1, false );
 					cmdBuffer->bindTexture( 2, g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ] ); cmdBuffer->setTextureSrgb( 2, false ); cmdBuffer->setSamplerUnnormalized( 2, false ); cmdBuffer->setSamplerNearest( 2, false );
-					for ( uint32_t i = 3; i < VKR_SAMPLER_SLOTS; i++ ) cmdBuffer->bindTexture( i, nullptr );
+					if ( g_bFrameGenMlRefiner.load() && g_FgMlRefiner.bReady && g_output.frameGenMlMask != nullptr )
+					{
+						cmdBuffer->bindTexture( 3, g_output.frameGenMlMask ); cmdBuffer->setTextureSrgb( 3, false ); cmdBuffer->setSamplerUnnormalized( 3, false ); cmdBuffer->setSamplerNearest( 3, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 3, nullptr );
+					}
+					if ( g_output.bFrameGenPrevFlowValid )
+					{
+						cmdBuffer->bindTexture( 4, g_output.frameGenFlow[ g_output.nFrameGenFlowIdx ^ 1u ] ); cmdBuffer->setTextureSrgb( 4, false ); cmdBuffer->setSamplerUnnormalized( 4, false ); cmdBuffer->setSamplerNearest( 4, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 4, nullptr );
+					}
+					if ( g_output.nFrameGenHistoryCount >= 3 && g_output.bFrameGenPrevFlowValid )
+					{
+						cmdBuffer->bindTexture( 5, g_output.frameGenHistory[ uPrev2Idx ] ); cmdBuffer->setTextureSrgb( 5, true ); cmdBuffer->setSamplerUnnormalized( 5, false ); cmdBuffer->setSamplerNearest( 5, false );
+					}
+					else
+					{
+						cmdBuffer->bindTexture( 5, nullptr );
+					}
+					for ( uint32_t i = 6; i < VKR_SAMPLER_SLOTS; i++ ) cmdBuffer->bindTexture( i, nullptr );
 					cmdBuffer->uploadConstants<FrameGenPushData_t>( uGameW, uGameH, uShaderMode, frameInfo->flFrameGenAlpha, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uDebugMode, 0.0f, g_flLastFrameGenFlowMs.load(), g_flLastFrameGenWarpMs.load() );
 					cmdBuffer->dispatch( div_roundup( uGameW, 8 ), div_roundup( uGameH, 8 ) );
+					g_uFrameGenPass2Dispatches.fetch_add( 1, std::memory_order_relaxed );
 					if ( oTimingSlot )
 						CompositeTimingMid( cmdBuffer.get(), *oTimingSlot );
 					localFrameInfo.layers.get( 0 ).tex = g_output.frameGenInterp;

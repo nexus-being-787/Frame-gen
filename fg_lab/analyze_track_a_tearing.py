@@ -120,6 +120,7 @@ def main() -> int:
             f"[FLOW DIAGNOSTICS] samples={fd_cur['samples']}, scene_cuts={fd_cur.get('scene_cut_triggers', 0)}, "
             f"fallback_frac={fd_cur.get('mean_fallback_frac', 0.0):.3f}, mean_conf={fd_cur.get('mean_conf', 0.0):.3f}, "
             f"flow_mag(p50/p95/p99)={fd_cur.get('flow_mag_p50', 0.0):.1f}/{fd_cur.get('flow_mag_p95', 0.0):.1f}/{fd_cur.get('flow_mag_p99', 0.0):.1f} px, "
+            f"saturated_sampled={fd_cur.get('flow_mag_saturated', 0)}, nonfinite_sampled={fd_cur.get('flow_nonfinite', 0)}, "
             f"synth_skipped={cur.get('synthetic_skipped', 0)}, synth_dup={cur.get('synthetic_duplicated', 0)}"
         )
 

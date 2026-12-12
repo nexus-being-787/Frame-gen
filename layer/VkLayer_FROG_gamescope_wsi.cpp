@@ -288,6 +288,11 @@ namespace GamescopeWSILayer {
         return *minCount;
       }
 
+      if (auto lowLat = parseEnv<bool>("GAMESCOPE_FG_LOW_LATENCY"); lowLat && *lowLat) {
+        fprintf(stderr, "[Gamescope WSI] FrameGen low-latency JIT active: minImageCount=2 (1-in-flight queue depth)\n");
+        return 2u;
+      }
+
       return 3u;
     }();
 

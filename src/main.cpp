@@ -73,6 +73,7 @@ const struct option *gamescope_options = (struct option[]){
 	{ "fsr-sharpness", required_argument, nullptr, 0 },
 	{ "frame-gen", required_argument, nullptr, 0 },
 	{ "frame-gen-multiplier", required_argument, nullptr, 0 },
+	{ "frame-gen-mult", required_argument, nullptr, 0 },
 	{ "frame-gen-scene-cut", required_argument, nullptr, 0 },
 	{ "frame-gen-flow-scale", required_argument, nullptr, 0 },
 	{ "frame-gen-flow-div", required_argument, nullptr, 0 },
@@ -80,6 +81,7 @@ const struct option *gamescope_options = (struct option[]){
 	{ "frame-gen-debug", required_argument, nullptr, 0 },
 	{ "frame-gen-sharpness", required_argument, nullptr, 0 },
 	{ "frame-gen-low-latency", no_argument, nullptr, 0 },
+	{ "no-frame-gen-low-latency", no_argument, nullptr, 0 },
 	{ "frame-gen-no-adaptive", no_argument, nullptr, 0 },
 	{ "frame-gen-csv", required_argument, nullptr, 0 },
 	{ "frame-gen-auto-budget", no_argument, nullptr, 0 },
@@ -90,6 +92,12 @@ const struct option *gamescope_options = (struct option[]){
 	{ "frame-gen-stats", no_argument, nullptr, 0 },
 	{ "frame-gen-stats-json", required_argument, nullptr, 0 },
 	{ "frame-gen-force-vsync", no_argument, nullptr, 0 },
+	{ "frame-gen-allow-tearing", no_argument, nullptr, 0 },
+	{ "frame-gen-ml-refiner", no_argument, nullptr, 0 },
+	{ "frame-gen-ml-ultra", no_argument, nullptr, 0 },
+	{ "frame-gen-ml-transformer", no_argument, nullptr, 0 },
+	{ "frame-gen-target-fps", required_argument, nullptr, 0 },
+	{ "frame-gen-ml-weights", required_argument, nullptr, 0 },
 	{ "rt", no_argument, nullptr, 0 },
 	{ "prefer-vk-device", required_argument, 0 },
 	{ "expose-wayland", no_argument, 0 },
@@ -205,14 +213,19 @@ const char usage[] =
 	"                                     duplicate   => zero-artifact frame duplication pacing\n"
 	"                                     blend       => fast temporal blend with scene-cut guard\n"
 	"                                     opticalflow => lightweight Lucas-Kanade motion interpolation (Intel UHD tuned)\n"
-	"  --frame-gen-multiplier         frame generation multiplier (2, 3, or 4; default: 2)\n"
+	"  --frame-gen-mult, --frame-gen-multiplier\n"
+	"                                 multi-frame generation multiplier (2, 3, or 4; default: 2)\n"
 	"  --frame-gen-scene-cut          scene-cut luma threshold (0.02 to 1.0; default: 0.18)\n"
 	"  --frame-gen-flow-scale         optical flow motion clamp scale (0.25 to 4.0; default: 1.0)\n"
 	"  --frame-gen-flow-div           optical flow resolution divisor (2 = half-res, 4 = quarter-res; default: 4)\n"
 	"  --frame-gen-quality            preset quality (balanced = 1/4-res flow, ultra = 1/2-res flow)\n"
 	"  --frame-gen-debug              frame-gen debug view (off, split, flow, confidence, occlusion)\n"
 	"  --frame-gen-sharpness          synthetic-frame adaptive sharpness (0.0 to 1.0; default: 0.35)\n"
-	"  --frame-gen-low-latency        Reflex-style low-latency pacing (tighter midpoint & stale-subframe drop)\n"
+	"  --frame-gen-low-latency        Reflex-style JIT input pacing (default ON when FrameGen is active)\n"
+	"  --no-frame-gen-low-latency     disable Reflex-style JIT input pacing\n"
+	"  --frame-gen-ml-ultra           enable 1/4-res INT8 DP4a IntelFlowRefineNet flow & disocclusion refinement\n"
+	"  --frame-gen-ml-transformer     enable 7x7 non-local self-attention flow refinement (ML_TRANSFORMER tier)\n"
+	"  --frame-gen-target-fps         dynamic target output FPS (Hz or 'auto' for display refresh; varies 1x..4x)\n"
 	"  --frame-gen-no-adaptive        disable automatic hitch/stutter MFG throttling\n"
 	"  --frame-gen-csv                write per-frame real/synthetic pacing telemetry CSV to path\n"
 	"  --frame-gen-auto-budget        closed-loop auto-quality with hysteresis to stay under 3.5ms GPU budget\n"
@@ -221,7 +234,10 @@ const char usage[] =
 	"  --frame-gen-params             load tunable FrameGen shader constants from fg_params.json\n"
 	"  --frame-gen-stats              log per-pass Vulkan GPU timestamps for frame-gen flow & warp\n"
 	"  --frame-gen-stats-json         write live flip-timing, flips_off_vblank & frametime JSON stats to path\n"
-	"  --frame-gen-force-vsync        force strictly vblank-synced flips (block async/immediate & VRR off-vblank flips in FG mode)\n"
+	"  --frame-gen-force-vsync        force strictly vblank-synced flips in FG mode (default: on)\n"
+	"  --frame-gen-allow-tearing      opt in to async tearing flips while frame-gen is active (not recommended)\n"
+	"  --frame-gen-ml-refiner         enable 1/8-res INT8 DP4a neural mask refiner (requires VK_KHR_shader_integer_dot_product)\n"
+	"  --frame-gen-ml-weights         optional directory containing exported weights_i32.bin & params_f32.bin for ML refiner\n"
 	"  --expose-wayland               support wayland clients using xdg-shell\n"
 	"  -s, --mouse-sensitivity        multiply mouse movement by given decimal number\n"
 	"  --backend                      select rendering backend\n"
@@ -372,13 +388,21 @@ float g_flFrameGenSceneCut = 0.18f;
 float g_flFrameGenFlowScale = 1.0f;
 float g_flFrameGenSharpness = 0.35f;
 bool g_bFrameGenStats = false;
-bool g_bFrameGenLowLatency = false;
+bool g_bFrameGenLowLatency = true;
 bool g_bFrameGenAdaptive = true;
 bool g_bFrameGenAutoBudget = false;
 float g_flFrameGenMask[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 const char *g_sFrameGenCsvPath = nullptr;
 const char *g_sFrameGenStatsJsonPath = nullptr;
-bool g_bFrameGenForceVsync = false;
+bool g_bFrameGenForceVsync = true;
+std::atomic<bool> g_bFrameGenMlRefiner{ false };
+std::atomic<bool> g_bFrameGenMlUltra{ false };
+std::atomic<bool> g_bFrameGenMlTransformer{ false };
+std::atomic<int> g_nFrameGenTargetFps{ 0 };
+const char *g_sFrameGenMlWeightsDir = nullptr;
+std::atomic<bool> g_bFrameGenSceneCutPending{ false };
+std::atomic<uint64_t> g_uFrameGenPass1Dispatches{ 0 };
+std::atomic<uint64_t> g_uFrameGenPass2Dispatches{ 0 };
 FgTunableParams_t g_fgParams{};
 
 static void framegen_notify( const char *pszMsg )
@@ -985,7 +1009,7 @@ int main(int argc, char **argv)
 					g_upscaleFilterSharpness = parse_integer( optarg, opt_name );
 				} else if (strcmp(opt_name, "frame-gen") == 0) {
 					g_eFrameGenMode.store( parse_framegen_mode( optarg ) );
-				} else if (strcmp(opt_name, "frame-gen-multiplier") == 0) {
+				} else if (strcmp(opt_name, "frame-gen-multiplier") == 0 || strcmp(opt_name, "frame-gen-mult") == 0) {
 					int mult = parse_integer( optarg, opt_name );
 					g_nFrameGenMultiplier.store( std::clamp( mult, 2, 4 ) );
 				} else if (strcmp(opt_name, "frame-gen-scene-cut") == 0) {
@@ -1008,6 +1032,8 @@ int main(int argc, char **argv)
 					flCliFgSharpness = std::clamp( parse_float( optarg, opt_name ), 0.0f, 1.0f );
 				} else if (strcmp(opt_name, "frame-gen-low-latency") == 0) {
 					g_bFrameGenLowLatency = true;
+				} else if (strcmp(opt_name, "no-frame-gen-low-latency") == 0) {
+					g_bFrameGenLowLatency = false;
 				} else if (strcmp(opt_name, "frame-gen-no-adaptive") == 0) {
 					g_bFrameGenAdaptive = false;
 				} else if (strcmp(opt_name, "frame-gen-csv") == 0) {
@@ -1032,6 +1058,24 @@ int main(int argc, char **argv)
 					g_sFrameGenStatsJsonPath = optarg;
 				} else if (strcmp(opt_name, "frame-gen-force-vsync") == 0) {
 					g_bFrameGenForceVsync = true;
+				} else if (strcmp(opt_name, "frame-gen-allow-tearing") == 0) {
+					g_bFrameGenForceVsync = false;
+				} else if (strcmp(opt_name, "frame-gen-ml-refiner") == 0) {
+					g_bFrameGenMlRefiner.store( true );
+				} else if (strcmp(opt_name, "frame-gen-ml-ultra") == 0) {
+					g_bFrameGenMlRefiner.store( true );
+					g_bFrameGenMlUltra.store( true );
+				} else if (strcmp(opt_name, "frame-gen-ml-transformer") == 0) {
+					g_bFrameGenMlRefiner.store( true );
+					g_bFrameGenMlUltra.store( true );
+					g_bFrameGenMlTransformer.store( true );
+				} else if (strcmp(opt_name, "frame-gen-target-fps") == 0) {
+					if ( strcmp( optarg, "auto" ) == 0 )
+						g_nFrameGenTargetFps.store( -1 );
+					else
+						g_nFrameGenTargetFps.store( std::clamp( parse_integer( optarg, opt_name ), 30, 480 ) );
+				} else if (strcmp(opt_name, "frame-gen-ml-weights") == 0) {
+					g_sFrameGenMlWeightsDir = optarg;
 				} else if (strcmp(opt_name, "rt") == 0) {
 					g_bRt = true;
 				} else if (strcmp(opt_name, "prefer-vk-device") == 0) {
@@ -1177,6 +1221,9 @@ int main(int argc, char **argv)
 			free( envvar );
 		}
 	}
+
+	if ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF && g_bFrameGenLowLatency )
+		setenv( "GAMESCOPE_FG_LOW_LATENCY", "1", 0 );
 
 	XInitThreads();
 	g_mainThread = pthread_self();

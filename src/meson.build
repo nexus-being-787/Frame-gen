@@ -51,11 +51,22 @@ if run_command(glsl_compiler, ['--version', '--depfile', 'dummy.dep'], check: fa
     arguments : ['-V', '@INPUT@', '--vn', '@BASENAME@', '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '--quiet'],
     depfile   : '@BASENAME@.h.d',
   )
+  glsl_ml_generator = generator(
+    glsl_compiler,
+    output    : ['@BASENAME@.h'],
+    arguments : ['-V', '--target-env', 'vulkan1.3', '@INPUT@', '--vn', '@BASENAME@', '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '--quiet'],
+    depfile   : '@BASENAME@.h.d',
+  )
 else
   glsl_generator = generator(
     glsl_compiler,
     output    : ['@BASENAME@.h'],
     arguments : ['-V', '@INPUT@', '--vn', '@BASENAME@', '-o', '@OUTPUT@'],
+  )
+  glsl_ml_generator = generator(
+    glsl_compiler,
+    output    : ['@BASENAME@.h'],
+    arguments : ['-V', '--target-env', 'vulkan1.3', '@INPUT@', '--vn', '@BASENAME@', '-o', '@OUTPUT@'],
   )
 endif
 
@@ -81,7 +92,16 @@ shader_src = [
   'shaders/cs_framegen_pyramid.comp',
 ]
 
-spirv_shaders = glsl_generator.process(shader_src)
+ml_shader_src = [
+  'shaders/cs_framegen_mask_pack.comp',
+  'shaders/cs_framegen_mask_dp4a.comp',
+  'shaders/cs_framegen_nn_dp4a.comp',
+]
+
+spirv_shaders = [
+  glsl_generator.process(shader_src),
+  glsl_ml_generator.process(ml_shader_src),
+]
 
 reshade_src = [
   'reshade/source/effect_codegen_spirv.cpp',

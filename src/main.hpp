@@ -226,13 +226,23 @@ extern float g_flFrameGenMask[4]; // normalized x,y,w,h static HUD lock rect
 extern const char *g_sFrameGenCsvPath;
 extern const char *g_sFrameGenStatsJsonPath;
 extern bool g_bFrameGenForceVsync;
+extern std::atomic<bool> g_bFrameGenMlRefiner;
+extern std::atomic<bool> g_bFrameGenMlUltra;
+extern std::atomic<bool> g_bFrameGenMlTransformer;
+extern std::atomic<int> g_nFrameGenTargetFps;
+extern const char *g_sFrameGenMlWeightsDir;
+extern std::atomic<bool> g_bFrameGenSceneCutPending;
 extern std::atomic<float> g_flLastFrameGenFlowMs;
+extern std::atomic<float> g_flLastFrameGenMlRefinerMs;
 extern std::atomic<float> g_flLastFrameGenWarpMs;
+extern std::atomic<uint64_t> g_uFrameGenPass1Dispatches;
+extern std::atomic<uint64_t> g_uFrameGenPass2Dispatches;
 void FgTelemetryRecordDrmPageFlip( uint32_t uSequence, uint64_t ulPresentTimeNs );
 void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlags );
 struct FgFlowFrameStats_t;
-void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs );
+void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs, float flMlRefinerMs = -1.0f );
 void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st );
+void FgTelemetryRecordJitLatency( float flSavedMs, float flEmaClientMs, float flJitDelayMs );
 extern FgTunableParams_t g_fgParams;
 
 void gamescope_cycle_framegen_mode();

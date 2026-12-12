@@ -92,15 +92,23 @@ void FgTelemetryRecordWaylandPresented( uint64_t ulPresentTimeNs, uint32_t uFlag
 	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
 		s_fgTelemetry.RecordWaylandPresented( ulPresentTimeNs, uFlags );
 }
-void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs )
+void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlowMs, float flWarpMs, float flMlRefinerMs )
 {
 	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
-		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs );
+		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs, flMlRefinerMs );
 }
+#include "fg_ml_refiner.hpp"
+static FgJitInputPacer_t s_fgJitPacer{};
+
 void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st )
 {
 	if ( ( g_sFrameGenStatsJsonPath || g_sFrameGenCsvPath ) && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
 		s_fgTelemetry.RecordFlowStats( st );
+}
+void FgTelemetryRecordJitLatency( float flSavedMs, float flEmaClientMs, float flJitDelayMs )
+{
+	if ( g_sFrameGenStatsJsonPath && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+		s_fgTelemetry.RecordJitLatency( flSavedMs, flEmaClientMs, flJitDelayMs );
 }
 #include "wlserver.hpp"
 #include "rendervulkan.hpp"
@@ -7100,7 +7108,16 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
 
 		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && w && !bCloseEnough )
 		{
-			uint64_t schedule = w->last_commit_first_latch_time + g_SteamCompMgrLimitedAppRefreshCycle;
+			uint64_t ulJitDelayNs = 0;
+			if ( g_bFrameGenLowLatency && g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF )
+			{
+				const float flDispMs = ( nRefreshHz > 0 ) ? ( 1000.0f / float( nRefreshHz ) ) : 16.6667f;
+				const int nMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
+				ulJitDelayNs = std::min<uint64_t>(
+					s_fgJitPacer.ComputeJitDelayNs( flDispMs, nMult ),
+					g_SteamCompMgrLimitedAppRefreshCycle / 2u );
+			}
+			uint64_t schedule = w->last_commit_first_latch_time + g_SteamCompMgrLimitedAppRefreshCycle + ulJitDelayNs;
 
 			if ( now + k_ulVRRScheduleFudge < schedule )
 			{
@@ -11188,7 +11205,7 @@ steamcompmgr_main(int argc, char **argv)
 			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
 			const bool bFrameGenEnabledNow = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF );
 			const bool bFgForceVsyncNow = g_bFrameGenForceVsync && bFrameGenEnabledNow;
-			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus ) || bFgForceVsyncNow;
+			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus );
 
 			// If we are compositing, always force sync flips because we currently wait
 			// for composition to finish before submitting.
@@ -11206,7 +11223,7 @@ steamcompmgr_main(int argc, char **argv)
 
 			FlipType eFlipType = FlipType::Normal;
 
-			if ( bForceSyncFlip )
+			if ( bForceSyncFlip || bFgForceVsyncNow )
 				eFlipType = FlipType::Normal;
 			else if ( bVRR )
 				eFlipType = FlipType::VRR;
@@ -11315,6 +11332,12 @@ steamcompmgr_main(int argc, char **argv)
 			const int nFrameGenMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
 			const bool bCanFrameGen = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF ) &&
 				!window_is_steam( pPaintFocus->focusWindow );
+			static int s_nLastSyncedFrameGenMult = -1;
+			if ( bCanFrameGen && nFrameGenMult != s_nLastSyncedFrameGenMult )
+			{
+				s_nLastSyncedFrameGenMult = nFrameGenMult;
+				update_app_target_refresh_cycle();
+			}
 
 			if ( bCanFrameGen )
 			{
@@ -11326,11 +11349,29 @@ steamcompmgr_main(int argc, char **argv)
 						const double flDeltaNs = double( ulNowNs - s_ulLastRealFrameNs );
 						if ( flDeltaNs >= 8'000'000.0 && flDeltaNs <= 100'000'000.0 )
 							s_flRealFrameIntervalNs = 0.80 * s_flRealFrameIntervalNs + 0.20 * flDeltaNs;
+						if ( g_bFrameGenLowLatency )
+						{
+							const float flDispMs = ( g_nOutputRefresh > 1000 ) ? ( 1'000'000.0f / float( g_nOutputRefresh ) ) : 16.6667f;
+							const float flClientRenderMs = std::clamp( float( flDeltaNs / 1e6 ) - g_flLastFrameGenFlowMs.load() - g_flLastFrameGenWarpMs.load(), 1.0f, flDispMs * float( nFrameGenMult ) );
+							s_fgJitPacer.RecordClientRenderMs( flClientRenderMs );
+							const float flJitDelayMs = s_fgJitPacer.ComputeJitDelayMs( flDispMs, nFrameGenMult );
+							// Saved latency = JIT wakeup delay + 1-frame double-buffer queue depth reduction vs triple buffering
+							const float flSavedMs = flJitDelayMs + flDispMs;
+							FgTelemetryRecordJitLatency( flSavedMs, s_fgJitPacer.flEmaClientFrameMs, flJitDelayMs );
+						}
 					}
 					const double flLastDeltaNs = ( s_ulLastRealFrameNs > 0 && ulNowNs > s_ulLastRealFrameNs ) ? double( ulNowNs - s_ulLastRealFrameNs ) : s_flRealFrameIntervalNs;
 					s_ulLastRealFrameNs = ulNowNs;
 					int nEffectiveMult = nFrameGenMult;
-					if ( g_bFrameGenAdaptive )
+					const int nTargetFpsCfg = g_nFrameGenTargetFps.load();
+					if ( nTargetFpsCfg != 0 )
+					{
+						const float flTargetHz = ( nTargetFpsCfg < 0 )
+							? ( ( g_nOutputRefresh > 1000 ) ? ( float( g_nOutputRefresh ) / 1000.0f ) : 60.0f )
+							: float( nTargetFpsCfg );
+						nEffectiveMult = FgComputeDynamicMult( s_flRealFrameIntervalNs / 1e6, flTargetHz );
+					}
+					else if ( g_bFrameGenAdaptive )
 					{
 						const double flDisplayPeriodNs = ( g_nOutputRefresh > 0 ) ? ( 1e12 / double( g_nOutputRefresh ) ) : 16'666'667.0;
 						if ( s_flRealFrameIntervalNs < flDisplayPeriodNs * 1.35 )
@@ -11349,6 +11390,9 @@ steamcompmgr_main(int argc, char **argv)
 						uSkippedNow += uint64_t( nFrameGenMult - nEffectiveMult );
 					if ( uSkippedNow > 0 )
 						s_fgTelemetry.RecordSyntheticOutcome( uSkippedNow, 0 );
+					// Instant scene-cut / loading-screen suppression: bypass warping for this frame (clean repeat alpha=1.0)
+					if ( g_bFrameGenSceneCutPending.exchange( false ) )
+						nEffectiveMult = 1;
 					s_nFrameGenCycleMult = nEffectiveMult;
 					s_nFrameGenSubframesRemaining = nEffectiveMult - 1;
 					bFrameGenNewRealFrame = ( nEffectiveMult >= 2 );

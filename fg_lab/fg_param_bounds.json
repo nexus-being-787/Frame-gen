@@ -38,5 +38,6 @@
   "hud_static_lo": [0.001, 0.25],
   "hud_static_hi": [0.005, 0.60],
   "hud_edge_lo": [0.005, 0.50],
-  "hud_edge_hi": [0.05, 1.0]
+  "hud_edge_hi": [0.05, 1.0],
+  "ui_protect_strength": [0.0, 1.0]
 }

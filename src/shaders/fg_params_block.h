@@ -1,5 +1,5 @@
 // Shared scalar-layout GLSL parameter block for Gamescope FrameGen (FG-Lab Phase B Fixes).
-// Exact layout & defaults MUST match FgTunableParams_t in src/fg_params.hpp (40 floats = 160 bytes).
+// Exact layout & defaults MUST match FgTunableParams_t in src/fg_params.hpp (41 floats = 164 bytes).
 #ifndef FG_PARAMS_BLOCK_H_
 #define FG_PARAMS_BLOCK_H_
 
@@ -49,11 +49,12 @@ struct FgParams_t {
     float hud_static_hi;          // default: 0.025
     float hud_edge_lo;            // default: 0.08
     float hud_edge_hi;            // default: 0.22
+    float ui_protect_strength;    // default: 1.0
 };
 
 
 // Bit-exact IEEE-754 float32 accessor for --debug-param-echo (u_debugMode == 5u).
-// Field indices 0..39 match FgParams_t and k_FgParamBounds[40] identically.
+// Field indices 0..40 match FgParams_t and k_FgParamBounds[41] identically.
 uint fgParamEchoBits(FgParams_t p, uint idx) {
     float v = 0.0;
     switch (idx) {
@@ -97,6 +98,7 @@ uint fgParamEchoBits(FgParams_t p, uint idx) {
         case 37u: v = p.hud_static_hi; break;
         case 38u: v = p.hud_edge_lo; break;
         case 39u: v = p.hud_edge_hi; break;
+        case 40u: v = p.ui_protect_strength; break;
         default:  return 0u;
     }
     return floatBitsToUint(v);

@@ -88,22 +88,28 @@ void main()
     vec2 invL2 = 1.0 / vec2(max(textureSize(s_samplers[5], 0), ivec2(1)));
     vec2 uv = (vec2(min(pos, uvec2(u_flowWidth - 1u, u_flowHeight - 1u))) + 0.5) * invL0;
 
-    // Frame-level Global Scene-Cut Detection (9 screen-wide 1/16-res blurred blocks — never trips on local edges!)
+    // Frame-level Global Scene-Cut & Menu-Transition Detection (16 screen-wide 1/16-res blocks):
+    // Triggers when global mean luma delta exceeds u_sceneCutThresh OR >65% of screen blocks fail luma continuity.
     float globalCut = 0.0;
-    for (int gy = 0; gy < 3; gy++)
+    float cutBlocks = 0.0;
+    for (int gy = 0; gy < 4; gy++)
     {
-        for (int gx = 0; gx < 3; gx++)
+        for (int gx = 0; gx < 4; gx++)
         {
-            vec2 guv = vec2(0.2 + 0.3 * float(gx), 0.2 + 0.3 * float(gy));
+            vec2 guv = vec2(0.125 + 0.25 * float(gx), 0.125 + 0.25 * float(gy));
             float l0 = textureLod(s_samplers[5], guv, 0.0).r;
             float l1 = textureLod(s_samplers[6], guv, 0.0).r;
-            globalCut += abs(l1 - l0);
+            float d = abs(l1 - l0);
+            globalCut += d;
+            if (d > u_sceneCutThresh)
+                cutBlocks += 1.0;
         }
     }
-    globalCut *= (1.0 / 9.0);
-    bool isSceneCut = (globalCut > u_sceneCutThresh);
+    globalCut *= (1.0 / 16.0);
+    float cutBlockFrac = cutBlocks * (1.0 / 16.0);
+    bool isSceneCut = (globalCut > u_sceneCutThresh) || (cutBlockFrac > 0.65);
     if (pos.x == 0u && pos.y == 0u)
-        imageStore(dst_chroma, ivec2(0, 0), vec4(isSceneCut ? 1.0 : 0.0, globalCut, u_sceneCutThresh, 0.0));
+        imageStore(dst_chroma, ivec2(0, 0), vec4(isSceneCut ? 1.0 : 0.0, globalCut, u_sceneCutThresh, cutBlockFrac));
 
     float scale = clamp(u_flowScale, 0.25, 4.0);
     vec2 temporalL0 = vec2(0.0);
@@ -227,13 +233,28 @@ void main()
     if (u_hasPrevFlow != 0u && length(bestProp - temporalL0) < u_p.temporal_gate * scale)
         bestProp = mix(bestProp, temporalL0, u_p.temporal_blend);
 
-    // Physical Flow Divergence + Symmetric Residual Occlusion Mask
-    float divFlow = abs((nFlows[1].x - nFlows[0].x) + (nFlows[3].y - nFlows[2].y));
-    vec2 hFinal = bestProp * 0.5 * invL0;
-    float symErr = pointCost(fetchLevelExact(0, 0, uv - hFinal), fetchLevelExact(0, 1, uv + hFinal));
+    // Clamp refined flow to reliable pyramid search bounds to prevent dark-scene DIS runaway
+    float maxFlowL0 = (3.0 * scale * 4.0 + 3.0) * 1.5;
+    float flowLenL0 = length(bestProp);
+    if (flowLenL0 > maxFlowL0)
+        bestProp *= (maxFlowL0 / flowLenL0);
 
-    float occlusion = clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0);
-    float confidence = 1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr);
+    // Physical Flow Divergence (span-normalized across 8x8 workgroup edges to prevent 32x32 tile seams)
+    float dxSpan = (lid.x > 0u && lid.x < 7u) ? 2.0 : 1.0;
+    float dySpan = (lid.y > 0u && lid.y < 7u) ? 2.0 : 1.0;
+    float divFlow = abs((nFlows[1].x - nFlows[0].x) * (2.0 / dxSpan) + (nFlows[3].y - nFlows[2].y) * (2.0 / dySpan));
+
+    // Final-flow symmetric photometric residual (Census + bilinear luma) + screen-edge OOB guard
+    vec2 hFinal = bestProp * 0.5 * invL0;
+    vec2 uv0F = uv - hFinal;
+    vec2 uv1F = uv + hFinal;
+    bool oobFlow = any(lessThan(uv0F, vec2(0.0))) || any(greaterThan(uv0F, vec2(1.0))) ||
+                   any(lessThan(uv1F, vec2(0.0))) || any(greaterThan(uv1F, vec2(1.0)));
+    float symLumaErr = abs(fetchLumaLinear0(0, uv0F) - fetchLumaLinear0(1, uv1F));
+    float symErr = max(pointCost(fetchLevelExact(0, 0, uv0F), fetchLevelExact(0, 1, uv1F)), symLumaErr * 2.5);
+
+    float occlusion = oobFlow ? 1.0 : clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0);
+    float confidence = oobFlow ? 0.0 : (1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr));
 
     vec2 flowFullPx = bestProp * float(u_flowDiv);
     imageStore(dst, ivec2(pos), vec4(flowFullPx.x, flowFullPx.y, confidence, occlusion));

@@ -623,12 +623,13 @@ struct VulkanOutput_t
 	gamescope::OwningRc<CVulkanTexture> nisUsmImage;
 
 	// Frame generation history ring (overlay-free base game frames) + reduced-res flow & interp RT
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenHistory;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenLuma;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenLuma8;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenLuma16;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenHistory;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma8;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma16;
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenFlow;
 	gamescope::OwningRc<CVulkanTexture> frameGenMeta;
+	gamescope::OwningRc<CVulkanTexture> frameGenMlMask;
 	gamescope::OwningRc<CVulkanTexture> frameGenInterp;
 	uint32_t nFrameGenHistoryIdx = 0;
 	uint32_t nFrameGenHistoryCount = 0;
@@ -636,6 +637,7 @@ struct VulkanOutput_t
 	uint64_t ulFrameGenHistoryEpoch = 0;
 	uint64_t ulFrameGenFlowEpoch = 0;
 	bool bFrameGenFlowValid = false;
+	bool bFrameGenPrevFlowValid = false;
 	bool bFrameGenHistoryValid = false;
 };
 
@@ -904,6 +906,7 @@ public:
 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
 	inline dev_t primaryDevId() {return m_drmPrimaryDevId;}
 	inline bool supportsFp16() {return m_bSupportsFp16;}
+	inline bool supportsInt8DotProduct() const {return m_bSupportsInt8DotProduct;}
 	inline std::vector<VkExtensionProperties>& supportedExtensions() {return m_supportedExts;}
 
 	inline std::pair<void *, uint32_t> uploadBufferData(uint32_t size)
@@ -966,6 +969,8 @@ protected:
 	dev_t m_drmPrimaryDevId = 0;
 
 	bool m_bSupportsFp16 = false;
+	bool m_bSupportsInt8 = false;
+	bool m_bSupportsInt8DotProduct = false;
 	uint32_t m_uVendorID = 0;
 	uint32_t m_uUploadAlignment = 16;
 	bool m_bHasDrmPrimaryDevId = false;

@@ -156,7 +156,7 @@ void main()
 
     if (u_debugMode == 5u)
     {
-        if (pos.y == 0u && pos.x < 40u)
+        if (pos.y == 0u && pos.x < 41u)
         {
             uint bits = fgParamEchoBits(u_p, pos.x);
             vec4 enc = vec4(
@@ -202,6 +202,21 @@ void main()
     vec2 flowPx     = flowSample.xy;
     float16_t conf  = clamp(float16_t(flowSample.z), 0.0hf, 1.0hf);
     float16_t occl  = clamp(float16_t(flowSample.w), 0.0hf, 1.0hf);
+
+    // Same-frame scene-cut / menu-transition bypass: zero-ghosting clean repeat when flow pass flagged a cut
+    if (u_debugMode == 0u && conf < 0.001hf && occl > 0.99hf && dot(flowPx, flowPx) < 1e-6)
+    {
+        imageStore(dst, ivec2(pos), vec4(vec3(currColor), 1.0));
+        return;
+    }
+
+    // Optional 1/8-res INT8 DP4a Neural Refiner mask (s_samplers[3]; nullDescriptor returns alpha=0 when off)
+    vec4 mlMask = textureLod(s_samplers[3], uv, 0.0);
+    if (mlMask.a > 0.5)
+    {
+        conf = mix(conf, clamp(float16_t(mlMask.r), 0.0hf, 1.0hf), 0.70hf);
+        occl = mix(occl, clamp(float16_t(mlMask.g), 0.0hf, 1.0hf), 0.70hf);
+    }
 
     if (u_debugMode != 0u)
     {
@@ -249,10 +264,52 @@ void main()
             flowPx = mix(flowPx, bgFlow, smoothstep(0.25, 0.75, float(occl)) * 0.85);
     }
 
+    // Automatic Per-Pixel Static HUD, Crosshair & Subtitle Protection
+    f16vec3 cL = f16vec3(textureLod(s_samplers[1], clamp(uv - vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb);
+    f16vec3 cR = f16vec3(textureLod(s_samplers[1], clamp(uv + vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb);
+    f16vec3 cU = f16vec3(textureLod(s_samplers[1], clamp(uv - vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb);
+    f16vec3 cD = f16vec3(textureLod(s_samplers[1], clamp(uv + vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb);
+    float16_t uiEdgeContrast = max(max(abs(currLuma - luma16(cL)), abs(currLuma - luma16(cR))),
+                                   max(abs(currLuma - luma16(cU)), abs(currLuma - luma16(cD))));
+    float16_t staticDelta = length(currColor - prevColor);
+
+    vec2 fOffX = vec2(invSize.x * 4.0, 0.0);
+    vec2 fOffY = vec2(0.0, invSize.y * 4.0);
+    float localFlowMag = max(flowMag, max(
+        max(length(textureLod(s_samplers[2], clamp(uv - fOffX, 0.0, 1.0), 0.0).xy),
+            length(textureLod(s_samplers[2], clamp(uv + fOffX, 0.0, 1.0), 0.0).xy)),
+        max(length(textureLod(s_samplers[2], clamp(uv - fOffY, 0.0, 1.0), 0.0).xy),
+            length(textureLod(s_samplers[2], clamp(uv + fOffY, 0.0, 1.0), 0.0).xy))));
+
+    float staticMatch = 1.0 - smoothstep(u_p.hud_static_lo, u_p.hud_static_hi, float(staticDelta));
+    float edgeMatch   = smoothstep(u_p.hud_edge_lo, u_p.hud_edge_hi, float(uiEdgeContrast));
+    float bgMotion    = smoothstep(1.5, 3.5, localFlowMag);
+    float uiProtectMask = clamp(staticMatch * max(edgeMatch, bgMotion * 0.90) * u_p.ui_protect_strength, 0.0, 1.0);
+    flowPx *= (1.0 - uiProtectMask);
+
+    // Second-order Quadratic Motion-Trajectory Warping (s_samplers[4] = prevFlow; nullDescriptor -> z=0 -> linear)
+    vec4 prevFlowSample = textureLod(s_samplers[4], uv, 0.0);
+    vec2 quadTerm = vec2(0.0);
+    if (prevFlowSample.z > 0.35 && float(conf) > 0.35 && uiProtectMask < 0.5)
+    {
+        vec2 accel = flowPx - prevFlowSample.xy;
+        float maxAccel = max(6.0, length(flowPx) * 0.75);
+        float accelLen = length(accel);
+        if (accelLen > maxAccel)
+            accel *= (maxAccel / accelLen);
+        float quadGate = smoothstep(0.35, 0.75, min(prevFlowSample.z, float(conf))) * (1.0 - uiProtectMask);
+        quadTerm = 0.5 * accel * u_alpha * (u_alpha - 1.0) * quadGate;
+    }
+
     // Bidirectional motion-compensated sampling (UV math stays FP32 for sub-pixel accuracy)
-    vec2 flowUV = flowPx * invSize;
-    vec2 uvPrev = clamp(uv - flowUV * u_alpha, vec2(0.0), vec2(1.0));
-    vec2 uvCurr = clamp(uv + flowUV * (1.0 - u_alpha), vec2(0.0), vec2(1.0));
+    vec2 dispPrev = flowPx * u_alpha + quadTerm;
+    vec2 dispCurr = flowPx * (1.0 - u_alpha) - quadTerm;
+    vec2 uvPrevRaw = uv - dispPrev * invSize;
+    vec2 uvCurrRaw = uv + dispCurr * invSize;
+    bool oobWarp = any(lessThan(uvPrevRaw, vec2(0.0))) || any(greaterThan(uvPrevRaw, vec2(1.0))) ||
+                   any(lessThan(uvCurrRaw, vec2(0.0))) || any(greaterThan(uvCurrRaw, vec2(1.0)));
+    vec2 uvPrev = clamp(uvPrevRaw, vec2(0.0), vec2(1.0));
+    vec2 uvCurr = clamp(uvCurrRaw, vec2(0.0), vec2(1.0));
 
     f16vec3 warpedPrev = f16vec3(textureLod(s_samplers[0], uvPrev, 0.0).rgb);
     f16vec3 warpedCurr = f16vec3(textureLod(s_samplers[1], uvCurr, 0.0).rgb);
@@ -265,22 +322,50 @@ void main()
     // Static HUD/text auto-protection
     float16_t edgeContrast = max(max(abs(currLuma - luma16(nL)), abs(currLuma - luma16(nR))),
                                  max(abs(currLuma - luma16(nU)), abs(currLuma - luma16(nD))));
-    float16_t staticDelta = length(currColor - prevColor);
-    float16_t hudProtect = (1.0hf - smoothstep(float16_t(u_p.hud_static_lo), float16_t(u_p.hud_static_hi), staticDelta)) * smoothstep(float16_t(u_p.hud_edge_lo), float16_t(u_p.hud_edge_hi), edgeContrast);
+    float16_t hudProtect = max(float16_t(staticMatch) * smoothstep(float16_t(u_p.hud_edge_lo), float16_t(u_p.hud_edge_hi), edgeContrast), float16_t(uiProtectMask));
 
     f16vec3 clampedPrev = varianceClamp16(warpedPrev, warpedCurr, nL, nR, nU, nD, float16_t(u_p.ycocg_gamma));
+
+    // 3-Frame Temporal Consistency & Specular Anti-Flicker (s_samplers[5] = frameGenHistory[t-2]; nullDescriptor -> a=0)
+    vec2 uvPrev2 = clamp(uvPrev - prevFlowSample.xy * invSize, vec2(0.0), vec2(1.0));
+    vec4 prev2Sample = textureLod(s_samplers[5], uvPrev2, 0.0);
+    if (prev2Sample.a > 0.5 && prevFlowSample.z > 0.35)
+    {
+        f16vec3 prev2Color = f16vec3(prev2Sample.rgb);
+        float16_t envAgree = 1.0hf - smoothstep(0.08hf, 0.25hf, abs(luma16(prev2Color) - luma16(warpedCurr)));
+        f16vec3 envMin = min(prev2Color, warpedCurr) - f16vec3(0.04hf);
+        f16vec3 envMax = max(prev2Color, warpedCurr) + f16vec3(0.04hf);
+        f16vec3 envClamped = clamp(clampedPrev, envMin, envMax);
+        clampedPrev = mix(clampedPrev, envClamped, envAgree * (1.0hf - hudProtect));
+    }
 
     float16_t warpErr = abs(luma16(warpedPrev) - luma16(warpedCurr));
     float16_t particlePop = smoothstep(float16_t(u_p.particle_static_lo), float16_t(u_p.particle_static_hi), staticDelta) * smoothstep(float16_t(u_p.particle_warp_lo), float16_t(u_p.particle_warp_hi), warpErr);
 
-    float16_t photoConf = 1.0hf - smoothstep(float16_t(u_p.photo_conf_lo), float16_t(u_p.photo_conf_hi), warpErr);
+    float16_t photoConf = oobWarp ? 0.0hf : (1.0hf - smoothstep(float16_t(u_p.photo_conf_lo), float16_t(u_p.photo_conf_hi), warpErr));
     float16_t totalConf = conf * photoConf * (1.0hf - particlePop * float16_t(u_p.particle_weight));
 
     float16_t errPrev = abs(luma16(clampedPrev) - prevLuma);
     float16_t errCurr = abs(luma16(warpedCurr) - currLuma);
     f16vec3 occlSafe = (occl > float16_t(u_p.occl_safe_occl_thresh) && warpErr > float16_t(u_p.occl_safe_err_thresh)) ? currColor : ((errCurr <= errPrev) ? warpedCurr : clampedPrev);
 
-    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, occl * float16_t(u_p.occl_blend_weight));
+    // Depth-proxy velocity-sorted foreground/background disocclusion healing (occl > 0.45):
+    // Slower-moving vector = unoccluded background, faster vector = foreground silhouette.
+    float occlF = float(occl);
+    float occlHealWeight = occlF * u_p.occl_blend_weight;
+    if (occlF > 0.45)
+    {
+        float magPrevSide = length(textureLod(s_samplers[2], uvPrev, 0.0).xy);
+        float magCurrSide = length(textureLod(s_samplers[2], uvCurr, 0.0).xy);
+        float velSplit = abs(magPrevSide - magCurrSide);
+        if (velSplit > 1.5)
+        {
+            occlSafe = (magPrevSide < magCurrSide) ? warpedPrev : warpedCurr;
+            occlHealWeight = max(occlHealWeight, smoothstep(0.45, 0.80, occlF));
+        }
+    }
+
+    f16vec3 motionComp = mix(mix(clampedPrev, warpedCurr, alpha), occlSafe, float16_t(occlHealWeight));
     f16vec3 fallback   = (abs(currLuma - prevLuma) > float16_t(u_sceneCutThresh) || warpErr > float16_t(u_p.fallback_warp_err))
         ? currColor
         : mix(prevColor, currColor, alpha);
@@ -292,16 +377,22 @@ void main()
         hudProtect = 1.0hf;
     interpColor = mix(interpColor, currColor, hudProtect);
 
-    // Motion-adaptive RCAS-lite sharpening
+    // Confidence-guided micro-contrast preservation & ringing-free RCAS-lite sharpening:
+    // Zeroes sharpening on disoccluded/particle regions (totalConf < 0.35) while keeping static HUD & high-conf pans crisp.
+    float sharpConfGate = smoothstep(0.35, 0.70, float(totalConf)) * (1.0 - smoothstep(0.35, 0.65, occlF)) * (1.0 - float(particlePop));
+    f16vec3 avgN = 0.25hf * (nL + nR + nU + nD);
+    f16vec3 detail = interpColor - avgN;
+    float localContrast = float(max(max(abs(detail.r), abs(detail.g)), abs(detail.b)));
+    float microGain = 0.22 * sharpConfGate * smoothstep(0.5, 4.0, flowMag) * (1.0 - float(hudProtect)) * (1.0 - smoothstep(0.18, 0.45, localContrast));
+    float rcasGain = 0.0;
     if (u_sharpness > 0.01)
     {
-        float16_t motionDamp = 1.0hf - 0.55hf * float16_t(smoothstep(4.0, 20.0, flowMag));
-        f16vec3 avgN = 0.25hf * (nL + nR + nU + nD);
-        f16vec3 detail = interpColor - avgN;
-        float16_t localContrast = max(max(abs(detail.r), abs(detail.g)), abs(detail.b));
-        float16_t adaptiveGain = float16_t(u_sharpness) * motionDamp * (1.0hf - smoothstep(0.15hf, 0.45hf, localContrast));
-        interpColor = clamp(interpColor + detail * adaptiveGain, f16vec3(0.0hf), f16vec3(1.0hf));
+        float motionDamp = 1.0 - 0.55 * smoothstep(4.0, 20.0, flowMag);
+        rcasGain = u_sharpness * motionDamp * max(sharpConfGate, float(hudProtect)) * (1.0 - smoothstep(0.15, 0.45, localContrast));
     }
+    float totalSharpGain = microGain + rcasGain;
+    if (totalSharpGain > 0.001)
+        interpColor = clamp(interpColor + detail * float16_t(totalSharpGain), f16vec3(0.0hf), f16vec3(1.0hf));
 
     if (u_debugMode == 1u)
     {
