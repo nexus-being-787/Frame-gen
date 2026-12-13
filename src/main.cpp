@@ -400,7 +400,7 @@ std::atomic<bool> g_bFrameGenMlRefiner{ false };
 std::atomic<bool> g_bFrameGenMlUltra{ false };
 std::atomic<bool> g_bFrameGenMlTransformer{ false };
 std::atomic<int> g_nFrameGenTargetFps{ 0 };
-std::atomic<uint32_t> g_uFrameGenPacingMode{ 0u }; // 0=legacy (default), 1=slots
+std::atomic<uint32_t> g_uFrameGenPacingMode{ 1u }; // 0=legacy, 1=slots (default)
 const char *g_sFrameGenMlWeightsDir = nullptr;
 std::atomic<bool> g_bFrameGenSceneCutPending{ false };
 std::atomic<uint64_t> g_uFrameGenPass1Dispatches{ 0 };

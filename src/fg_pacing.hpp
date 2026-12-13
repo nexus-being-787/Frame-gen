@@ -37,9 +37,9 @@ struct FgPacingConfig_t
     double flMaxDelayMs         = 95.0;   // Upper clamp on D (caps worst-case latency)
     double flJitterGain         = 2.6;    // Headroom multiplier on arrival jitter EMA
     double flSteadyMarginRatio  = 0.25;   // Steady-state margin as fraction of VBlank period
-    double flLateBoostStepMs    = 4.0;    // Reactive D boost on late VBlank
-    double flLateBoostDecayMs   = 0.12;   // Per-VBlank decay of reactive late boost
-    double flLateBoostMaxMs     = 28.0;   // Cap on reactive late boost
+    double flLateBoostStepMs    = 3.0;    // Reactive D boost on late VBlank
+    double flLateBoostDecayMs   = 0.35;   // Per-VBlank decay of reactive late boost
+    double flLateBoostMaxMs     = 24.0;   // Cap on reactive late boost
     double flMaxSlewUpMs        = 1.25;   // Max +delta D per VBlank (bounds step distortion)
     double flMaxSlewDownMs      = 0.50;   // Max -delta D per VBlank (smooth latency recovery)
     double flMaxExtrapAlpha     = 1.25;   // Used only under EXTRAPOLATE_LIMITED
@@ -110,6 +110,7 @@ public:
         m_flLastContentMs = 0.0;
         m_ulLastPairPrevId = 0;
         m_ulLastPairCurrId = 0;
+        m_ulLastAnchorFrameId = UINT64_MAX;
 
         m_uTotalVBlanks = 0;
         m_uLateVBlanks = 0;
@@ -204,12 +205,21 @@ public:
 
         m_uTotalVBlanks++;
 
-        // 1. Adaptive, rate-limited playout delay D
-        const double flSteadyMargin = m_cfg.flSteadyMarginRatio * m_flVBlankMs;
-        const double flTargetD = std::clamp(
-            m_flEmaDtMs + flSteadyMargin + m_cfg.flJitterGain * m_flJitterMs + m_flLateBoostMs,
-            m_cfg.flMinDelayMs,
-            m_cfg.flMaxDelayMs );
+        // 1. Adaptive, rate-limited playout delay D (trim steady margin when frame pacing is tight)
+        const double flSteadyMargin = ( 1.0 - 0.85 * m_flRegularity ) * ( m_cfg.flSteadyMarginRatio * m_flVBlankMs );
+        double flTargetD = m_flEmaDtMs + flSteadyMargin + m_cfg.flJitterGain * m_flJitterMs + m_flLateBoostMs;
+
+        // Gentle phase lock on steady streams (>= 1.45*Tv): pull c = v - D onto {0.5, 1.0}*dt grid
+        // so alternating VBlanks land on clean unmodified anchors & ~0.5 midpoints instead of 0.24/0.74 double-warps.
+        if ( m_uCount >= 2u && m_flRegularity > 0.70 && m_flEmaDtMs > 1.45 * m_flVBlankMs && m_flLateBoostMs < 0.5 )
+        {
+            const FgPacedFrame_t &newestRef = Newest();
+            const double flHalfDt = 0.5 * std::max( m_flEmaDtMs, 1.0 );
+            const double flPhaseErr = std::remainder( ( flVBlankMs - flTargetD ) - newestRef.flContentMs, flHalfDt );
+            const double flSafeMinD = std::max( m_cfg.flMinDelayMs, m_flEmaDtMs - 0.10 * m_flVBlankMs );
+            flTargetD = std::max( flTargetD + std::clamp( flPhaseErr * 0.5, -0.35 * flHalfDt, 0.35 * flHalfDt ), flSafeMinD );
+        }
+        flTargetD = std::clamp( flTargetD, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
 
         const double flDeltaD = flTargetD - m_flDelayDMs;
         if ( flDeltaD > 0.0 )
@@ -231,6 +241,7 @@ public:
 
         const FgPacedFrame_t &oldest = Oldest();
         const FgPacedFrame_t &newest = Newest();
+        uint64_t ulAnchorFrameId = m_ulLastAnchorFrameId;
 
         if ( m_uCount == 1u || flC <= oldest.flContentMs )
         {
@@ -242,6 +253,7 @@ public:
             out.flAlpha          = 1.0f;
             out.bSynthetic       = false;
             out.flContentMs      = flC;
+            ulAnchorFrameId      = oldest.ulFrameId;
             m_flLateBoostMs      = std::max( 0.0, m_flLateBoostMs - m_cfg.flLateBoostDecayMs );
         }
         else if ( flC <= newest.flContentMs )
@@ -269,6 +281,7 @@ public:
             out.uPrevHistorySlot = pPrev->uHistorySlot;
             out.uCurrHistorySlot = pCurr->uHistorySlot;
 
+            constexpr float kAnchorSnapMargin = 0.18f;
             if ( pCurr->bSceneCut )
             {
                 // True scene cut policy: hard-cut visually to curr (alpha=1.0, zero ghosting)
@@ -277,6 +290,25 @@ public:
                 out.flAlpha     = 1.0f;
                 out.bSynthetic  = false;
                 out.flContentMs = flC;
+                ulAnchorFrameId = pCurr->ulFrameId;
+            }
+            else if ( flAlpha >= ( 1.0f - kAnchorSnapMargin ) )
+            {
+                // Near curr real frame: emit unmodified real anchor (0 ms warp cost)
+                out.flAlpha     = 1.0f;
+                out.bSynthetic  = false;
+                out.flContentMs = flC;
+                ulAnchorFrameId = pCurr->ulFrameId;
+            }
+            else if ( flAlpha <= kAnchorSnapMargin && m_ulLastAnchorFrameId != pPrev->ulFrameId )
+            {
+                // Near prev real frame (and not yet shown as anchor): emit unmodified prev anchor
+                out.uPrevHistorySlot = pPrev->uHistorySlot;
+                out.uCurrHistorySlot = pPrev->uHistorySlot;
+                out.flAlpha          = 1.0f;
+                out.bSynthetic       = false;
+                out.flContentMs      = flC;
+                ulAnchorFrameId      = pPrev->ulFrameId;
             }
             else
             {
@@ -315,6 +347,7 @@ public:
                 out.flAlpha     = 1.0f;
                 out.bSynthetic  = false;
                 out.flContentMs = m_bHasLastOutput ? std::max( newest.flContentMs, m_flLastContentMs ) : newest.flContentMs;
+                ulAnchorFrameId = newest.ulFrameId;
             }
         }
 
@@ -332,6 +365,7 @@ public:
         m_flLastContentMs = out.flContentMs;
         m_ulLastPairPrevId = out.ulPrevFrameId;
         m_ulLastPairCurrId = out.ulCurrFrameId;
+        m_ulLastAnchorFrameId = ulAnchorFrameId;
         out.bValid = true;
         return out;
     }
@@ -384,6 +418,7 @@ private:
     double m_flLastContentMs = 0.0;
     uint64_t m_ulLastPairPrevId = 0;
     uint64_t m_ulLastPairCurrId = 0;
+    uint64_t m_ulLastAnchorFrameId = UINT64_MAX;
 
     uint64_t m_uTotalVBlanks = 0;
     uint64_t m_uLateVBlanks = 0;

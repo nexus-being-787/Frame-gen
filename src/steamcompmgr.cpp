@@ -11345,6 +11345,8 @@ steamcompmgr_main(int argc, char **argv)
 			static uint64_t s_ulLastRealFrameNs = 0;
 			static double s_flRealFrameIntervalNs = 33'333'333.0;
 			static gamescope::CFgSlotScheduler s_fgSlotScheduler{};
+			static gamescope::FgSlotDecision_t s_fgLastSlotDecision{};
+			static bool s_bFgSlotSchedulerActive = false;
 			static uint64_t s_ulFgSlotRealSeq = 0;
 			bool bFrameGenSynthetic = false;
 			bool bFrameGenNewRealFrame = false;
@@ -11376,6 +11378,7 @@ steamcompmgr_main(int argc, char **argv)
 
 			if ( bCanFrameGen && bUseSlotsPacing )
 			{
+				s_bFgSlotSchedulerActive = true;
 				if ( g_nOutputRefresh > 1000 )
 					s_fgSlotScheduler.SetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
 				const uint64_t ulNowNs = get_time_in_nanos();
@@ -11400,6 +11403,7 @@ steamcompmgr_main(int argc, char **argv)
 					const gamescope::FgSlotDecision_t dec = s_fgSlotScheduler.StepVBlank( flNowMs );
 					if ( dec.bValid )
 					{
+						s_fgLastSlotDecision = dec;
 						bFrameGenUseSlotPair = true;
 						uFrameGenPrevSlot = dec.uPrevHistorySlot;
 						uFrameGenCurrSlot = dec.uCurrHistorySlot;
@@ -11414,9 +11418,29 @@ steamcompmgr_main(int argc, char **argv)
 						bShouldPaint = true;
 					}
 				}
+				else if ( bFrameGenNewRealFrame && s_fgLastSlotDecision.bValid )
+				{
+					// Off-vblank arrival (VRR / allow-tearing): ingest new frame without leaking future pGameTex
+					bFrameGenUseSlotPair = true;
+					uFrameGenPrevSlot = s_fgLastSlotDecision.uPrevHistorySlot;
+					uFrameGenCurrSlot = s_fgLastSlotDecision.uCurrHistorySlot;
+					ulFrameGenPrevId = s_fgLastSlotDecision.ulPrevFrameId;
+					ulFrameGenCurrId = s_fgLastSlotDecision.ulCurrFrameId;
+					flFrameGenAlpha = 1.0f;
+					bFrameGenSynthetic = false;
+				}
 			}
 			else if ( bCanFrameGen )
 			{
+				if ( s_bFgSlotSchedulerActive )
+				{
+					gamescope::FgPacingConfig_t resetCfg{};
+					if ( g_nOutputRefresh > 1000 )
+						resetCfg.flRefreshHz = double( g_nOutputRefresh ) / 1000.0;
+					s_fgSlotScheduler.Reset( resetCfg );
+					s_fgLastSlotDecision = {};
+					s_bFgSlotSchedulerActive = false;
+				}
 				// Anti-stutter monotonic cadence: if a sub-frame / real anchor (alpha=1.0) is still pending,
 				// emit it BEFORE consuming an early hasRepaint (preserving hasRepaint for the next VBlank,
 				// up to 2 deferred VBlanks) so real anchor frames are never dropped and heavy Pass 1+2
@@ -11498,6 +11522,15 @@ steamcompmgr_main(int argc, char **argv)
 			}
 			else
 			{
+				if ( s_bFgSlotSchedulerActive )
+				{
+					gamescope::FgPacingConfig_t resetCfg{};
+					if ( g_nOutputRefresh > 1000 )
+						resetCfg.flRefreshHz = double( g_nOutputRefresh ) / 1000.0;
+					s_fgSlotScheduler.Reset( resetCfg );
+					s_fgLastSlotDecision = {};
+					s_bFgSlotSchedulerActive = false;
+				}
 				s_nFrameGenSubframesRemaining = 0;
 				s_nFrameGenDeferredRealVBlanks = 0;
 			}
