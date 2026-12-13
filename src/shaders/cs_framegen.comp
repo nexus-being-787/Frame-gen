@@ -272,27 +272,34 @@ void main()
     // Automatic Per-Pixel Static HUD, Crosshair & Subtitle Protection:
     // High local edge contrast + near-zero temporal delta while neighborhood background moves (>2.5 px)
     // clamps warp displacement to (0,0) and preserves razor-sharp UI across alpha = 0.25, 0.50, 0.75.
-    vec3 cL = textureLod(s_samplers[1], clamp(uv - vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
-    vec3 cR = textureLod(s_samplers[1], clamp(uv + vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
-    vec3 cU = textureLod(s_samplers[1], clamp(uv - vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
-    vec3 cD = textureLod(s_samplers[1], clamp(uv + vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
-    float uiEdgeContrast = max(max(abs(currLuma - luma(cL)), abs(currLuma - luma(cR))),
-                               max(abs(currLuma - luma(cU)), abs(currLuma - luma(cD))));
     float staticDelta = length(currColor - prevColor);
-
-    vec2 fOffX = vec2(invSize.x * 4.0, 0.0);
-    vec2 fOffY = vec2(0.0, invSize.y * 4.0);
-    float localFlowMag = max(flowMag, max(
-        max(length(textureLod(s_samplers[2], clamp(uv - fOffX, 0.0, 1.0), 0.0).xy),
-            length(textureLod(s_samplers[2], clamp(uv + fOffX, 0.0, 1.0), 0.0).xy)),
-        max(length(textureLod(s_samplers[2], clamp(uv - fOffY, 0.0, 1.0), 0.0).xy),
-            length(textureLod(s_samplers[2], clamp(uv + fOffY, 0.0, 1.0), 0.0).xy))));
-
     float staticMatch = 1.0 - smoothstep(u_p.hud_static_lo, u_p.hud_static_hi, staticDelta);
-    float edgeMatch   = smoothstep(u_p.hud_edge_lo, u_p.hud_edge_hi, uiEdgeContrast);
-    float bgMotion    = smoothstep(1.5, 3.5, localFlowMag);
-    float uiProtectMask = clamp(staticMatch * max(edgeMatch, bgMotion * 0.90) * u_p.ui_protect_strength, 0.0, 1.0);
-    flowPx *= (1.0 - uiProtectMask);
+    vec3 cL = currColor, cR = currColor, cU = currColor, cD = currColor;
+    bool hasCenterCross = false;
+    float uiProtectMask = 0.0;
+    if (staticMatch > 0.001)
+    {
+        cL = textureLod(s_samplers[1], clamp(uv - vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
+        cR = textureLod(s_samplers[1], clamp(uv + vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
+        cU = textureLod(s_samplers[1], clamp(uv - vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
+        cD = textureLod(s_samplers[1], clamp(uv + vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
+        hasCenterCross = true;
+        float uiEdgeContrast = max(max(abs(currLuma - luma(cL)), abs(currLuma - luma(cR))),
+                                   max(abs(currLuma - luma(cU)), abs(currLuma - luma(cD))));
+
+        vec2 fOffX = vec2(invSize.x * 4.0, 0.0);
+        vec2 fOffY = vec2(0.0, invSize.y * 4.0);
+        float localFlowMag = max(flowMag, max(
+            max(length(textureLod(s_samplers[2], clamp(uv - fOffX, 0.0, 1.0), 0.0).xy),
+                length(textureLod(s_samplers[2], clamp(uv + fOffX, 0.0, 1.0), 0.0).xy)),
+            max(length(textureLod(s_samplers[2], clamp(uv - fOffY, 0.0, 1.0), 0.0).xy),
+                length(textureLod(s_samplers[2], clamp(uv + fOffY, 0.0, 1.0), 0.0).xy))));
+
+        float edgeMatch   = smoothstep(u_p.hud_edge_lo, u_p.hud_edge_hi, uiEdgeContrast);
+        float bgMotion    = smoothstep(1.5, 3.5, localFlowMag);
+        uiProtectMask = clamp(staticMatch * max(edgeMatch, bgMotion * 0.90) * u_p.ui_protect_strength, 0.0, 1.0);
+        flowPx *= (1.0 - uiProtectMask);
+    }
 
     // Second-order Quadratic Motion-Trajectory Warping (s_samplers[4] = prevFlow; nullDescriptor -> z=0 -> linear)
     vec4 prevFlowSample = textureLod(s_samplers[4], uv, 0.0);
@@ -322,10 +329,18 @@ void main()
     vec3 warpedCurr = textureLod(s_samplers[1], uvCurr, 0.0).rgb;
 
     // Single shared 4-neighbor cross reused for YCoCg anti-ghosting, HUD protection, and RCAS-lite
-    vec3 nL = textureLod(s_samplers[1], clamp(uvCurr - vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
-    vec3 nR = textureLod(s_samplers[1], clamp(uvCurr + vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
-    vec3 nU = textureLod(s_samplers[1], clamp(uvCurr - vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
-    vec3 nD = textureLod(s_samplers[1], clamp(uvCurr + vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
+    vec3 nL, nR, nU, nD;
+    if (hasCenterCross && dot(dispCurr, dispCurr) < 1e-6)
+    {
+        nL = cL; nR = cR; nU = cU; nD = cD;
+    }
+    else
+    {
+        nL = textureLod(s_samplers[1], clamp(uvCurr - vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
+        nR = textureLod(s_samplers[1], clamp(uvCurr + vec2(invSize.x, 0.0), 0.0, 1.0), 0.0).rgb;
+        nU = textureLod(s_samplers[1], clamp(uvCurr - vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
+        nD = textureLod(s_samplers[1], clamp(uvCurr + vec2(0.0, invSize.y), 0.0, 1.0), 0.0).rgb;
+    }
 
     float edgeContrast = max(max(abs(currLuma - luma(nL)), abs(currLuma - luma(nR))),
                              max(abs(currLuma - luma(nU)), abs(currLuma - luma(nD))));
@@ -334,16 +349,19 @@ void main()
     vec3 clampedPrev = varianceClamp(warpedPrev, warpedCurr, nL, nR, nU, nD, u_p.ycocg_gamma);
 
     // 3-Frame Temporal Consistency & Specular Anti-Flicker (s_samplers[5] = frameGenHistory[t-2]; nullDescriptor -> a=0)
-    vec2 uvPrev2 = clamp(uvPrev - prevFlowSample.xy * invSize, vec2(0.0), vec2(1.0));
-    vec4 prev2Sample = textureLod(s_samplers[5], uvPrev2, 0.0);
-    if (prev2Sample.a > 0.5 && prevFlowSample.z > 0.35)
+    if (prevFlowSample.z > 0.35 && hudProtect < 0.999)
     {
-        vec3 prev2Color = prev2Sample.rgb;
-        float envAgree = 1.0 - smoothstep(0.08, 0.25, abs(luma(prev2Color) - luma(warpedCurr)));
-        vec3 envMin = min(prev2Color, warpedCurr) - vec3(0.04);
-        vec3 envMax = max(prev2Color, warpedCurr) + vec3(0.04);
-        vec3 envClamped = clamp(clampedPrev, envMin, envMax);
-        clampedPrev = mix(clampedPrev, envClamped, envAgree * (1.0 - hudProtect));
+        vec2 uvPrev2 = clamp(uvPrev - prevFlowSample.xy * invSize, vec2(0.0), vec2(1.0));
+        vec4 prev2Sample = textureLod(s_samplers[5], uvPrev2, 0.0);
+        if (prev2Sample.a > 0.5)
+        {
+            vec3 prev2Color = prev2Sample.rgb;
+            float envAgree = 1.0 - smoothstep(0.08, 0.25, abs(luma(prev2Color) - luma(warpedCurr)));
+            vec3 envMin = min(prev2Color, warpedCurr) - vec3(0.04);
+            vec3 envMax = max(prev2Color, warpedCurr) + vec3(0.04);
+            vec3 envClamped = clamp(clampedPrev, envMin, envMax);
+            clampedPrev = mix(clampedPrev, envClamped, envAgree * (1.0 - hudProtect));
+        }
     }
 
     float warpErr = abs(luma(warpedPrev) - luma(warpedCurr));

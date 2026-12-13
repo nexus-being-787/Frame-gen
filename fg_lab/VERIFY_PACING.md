@@ -57,9 +57,11 @@ python3 -B fg_lab/test_pacing_sim.py
 Capture 30–60 s runs comparing `--frame-gen-pacing legacy` vs `--frame-gen-pacing slots` (with `--frame-gen-no-adaptive --frame-gen-scene-cut 0.30` and ML flags off for clean pacing isolation):
 ```bash
 # Legacy baseline
-gamescope -W 1280 -H 720 -r 60 --frame-gen --frame-gen-pacing legacy --frame-gen-no-adaptive --frame-gen-scene-cut 0.30   --frame-gen-csv /tmp/fg_legacy.csv --frame-gen-stats-json /tmp/fg_legacy.json -- %command%
+gamescope -W 1280 -H 720 -r 60 --frame-gen opticalflow --frame-gen-pacing legacy --frame-gen-no-adaptive --frame-gen-scene-cut 0.30 \
+  --frame-gen-csv /tmp/fg_legacy.csv --frame-gen-stats-json /tmp/fg_legacy.json -- %command%
 
 # Time-based VBlank slot scheduler
-gamescope -W 1280 -H 720 -r 60 --frame-gen --frame-gen-pacing slots --frame-gen-no-adaptive --frame-gen-scene-cut 0.30   --frame-gen-csv /tmp/fg_slots.csv --frame-gen-stats-json /tmp/fg_slots.json -- %command%
+gamescope -W 1280 -H 720 -r 60 --frame-gen opticalflow --frame-gen-pacing slots --frame-gen-no-adaptive --frame-gen-scene-cut 0.30 \
+  --frame-gen-csv /tmp/fg_slots.csv --frame-gen-stats-json /tmp/fg_slots.json -- %command%
 ```
 Inspect `slot_pacing` (`step_err_std_ms`, `repeat_count`, `repeat_rate`, `mean_delay_d_ms`) in `/tmp/fg_slots.json` vs `/tmp/fg_legacy.json`, and run the CSV triage snippet on `/tmp/fg_legacy.csv` and `/tmp/fg_slots.csv`.

@@ -5824,6 +5824,8 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				const uint32_t uCurrIdx  = frameInfo->bFrameGenUseSlotPair ? ( frameInfo->uFrameGenCurrSlot % kHistSlots ) : g_output.nFrameGenHistoryIdx;
 				const uint32_t uPrevIdx  = frameInfo->bFrameGenUseSlotPair ? ( frameInfo->uFrameGenPrevSlot % kHistSlots ) : ( ( uCurrIdx + kHistSlots - 1u ) % kHistSlots );
 				const uint32_t uPrev2Idx = ( uPrevIdx + kHistSlots - 1u ) % kHistSlots;
+				const bool bSafePrev2 = ( g_output.nFrameGenHistoryCount >= 3 ) && g_output.bFrameGenPrevFlowValid &&
+					( !frameInfo->bFrameGenUseSlotPair || ( uPrev2Idx != uNextIdx && uPrev2Idx != uCurrIdx && uPrev2Idx != uPrevIdx ) );
 				const bool bEmitMidpointNow = frameInfo->bFrameGenNewRealFrame && g_output.nFrameGenHistoryCount >= 2 && frameInfo->flFrameGenAlpha < 0.99f && ( !frameInfo->bFrameGenUseSlotPair || uPrevIdx != uCurrIdx );
 				const uint32_t uShaderMode = uint32_t( frameInfo->eFrameGenMode );
 				const bool bFlowCachedForPair = frameInfo->bFrameGenUseSlotPair && g_output.bFrameGenFlowValid &&
@@ -5897,7 +5899,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					{
 						cmdBuffer->bindTexture( 4, nullptr );
 					}
-					if ( g_output.nFrameGenHistoryCount >= 3 && g_output.bFrameGenPrevFlowValid )
+					if ( bSafePrev2 )
 					{
 						cmdBuffer->bindTexture( 5, g_output.frameGenHistory[ uPrev2Idx ] ); cmdBuffer->setTextureSrgb( 5, true ); cmdBuffer->setSamplerUnnormalized( 5, false ); cmdBuffer->setSamplerNearest( 5, false );
 					}
@@ -5915,6 +5917,20 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					localFrameInfo.layers.get( 0 ).tex = g_output.frameGenInterp;
 					bRanFrameGenWarp = true;
 				}
+				else if ( frameInfo->bFrameGenUseSlotPair )
+				{
+					// Delayed anchor frame: ensure prepCmd history writes are visible, then display uCurrIdx (not future pGameTex!)
+					VkMemoryBarrier fgAnchorBarrier = {
+						.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+						.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+						.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+					};
+					g_device.vk.CmdPipelineBarrier( cmdBuffer->rawBuffer(),
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+						0, 1, &fgAnchorBarrier, 0, nullptr, 0, nullptr );
+					localFrameInfo.layers.get( 0 ).tex = g_output.frameGenHistory[ uCurrIdx ];
+				}
 			}
 			else if ( g_output.bFrameGenHistoryValid )
 			{
@@ -5924,6 +5940,8 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					? ( frameInfo->uFrameGenPrevSlot % kHistSlots )
 					: ( ( g_output.nFrameGenHistoryCount >= 2 ) ? ( ( uCurrIdx + kHistSlots - 1u ) % kHistSlots ) : uCurrIdx );
 				const uint32_t uPrev2Idx = ( g_output.nFrameGenHistoryCount >= 3 ) ? ( ( uPrevIdx + kHistSlots - 1u ) % kHistSlots ) : uPrevIdx;
+				const bool bSafePrev2Else = ( g_output.nFrameGenHistoryCount >= 3 ) && g_output.bFrameGenPrevFlowValid &&
+					( !frameInfo->bFrameGenUseSlotPair || ( uPrev2Idx != uCurrIdx && uPrev2Idx != uPrevIdx ) );
 				if ( frameInfo->flFrameGenAlpha >= 0.99f || g_output.nFrameGenHistoryCount < 2 || uPrevIdx == uCurrIdx )
 				{
 					// Monotonic real anchor frame: ZERO flow, ZERO warp — straight into native FSR/RCAS + live overlays!
@@ -5964,7 +5982,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 					{
 						cmdBuffer->bindTexture( 4, nullptr );
 					}
-					if ( g_output.nFrameGenHistoryCount >= 3 && g_output.bFrameGenPrevFlowValid )
+					if ( bSafePrev2Else )
 					{
 						cmdBuffer->bindTexture( 5, g_output.frameGenHistory[ uPrev2Idx ] ); cmdBuffer->setTextureSrgb( 5, true ); cmdBuffer->setSamplerUnnormalized( 5, false ); cmdBuffer->setSamplerNearest( 5, false );
 					}
