@@ -53,8 +53,8 @@ def verify_source_invariants() -> None:
     hr = (REPO_ROOT / "fg_lab" / "fg_headless_runner.cpp").read_text()
 
     # 1. 3-frame ring buffer in rendervulkan.hpp/cpp & fg_headless_runner.cpp
-    assert ", 6> frameGenHistory;" in rh and ", 6> frameGenLuma;" in rh, \
-        "src/rendervulkan.hpp missing 3-frame ring buffer [3]"
+    assert "kFrameGenHistorySlots = 8u;" in rh and "kFrameGenHistorySlots> frameGenHistory;" in rh and "kFrameGenHistorySlots> frameGenLuma;" in rh, \
+        "src/rendervulkan.hpp must match CFgSlotScheduler::kRingCapacity (8 slots)"
     assert "kHistSlots" in rv and "uPrev2Idx" in rv and "bFlowCachedForPair" in rv, \
         "src/rendervulkan.cpp missing modulo-3 ring-buffer advance"
     assert "imgHist[3]" in hr and "prev2HistIdx" in hr, \
@@ -86,7 +86,11 @@ def verify_source_invariants() -> None:
 
     assert '"frame-gen-pacing"' in mc and "g_uFrameGenPacingMode" in mc, "src/main.cpp missing --frame-gen-pacing CLI flag"
     assert "CFgSlotScheduler" in sc and "content_time_error_ms" in sc, "src/steamcompmgr.cpp missing CFgSlotScheduler or Step D CSV telemetry"
-    print("[PASS] Source invariants verified (6-slot ring buffer, s_samplers[5] anti-flicker, 7x7 DP4a attention, dynamic MFG, slot pacing + telemetry)")
+    assert "else if ( frameInfo->bFrameGenUseSlotPair )" in rv, \
+        "src/rendervulkan.cpp must route arrival VBlanks with !bEmitMidpointNow to delayed slot history (never leak pGameTex)"
+    assert "frameInfo->flFrameGenAlpha <= 0.01f" in rv and "uPrev2Idx != uNextIdx" in rv, \
+        "src/rendervulkan.cpp missing alpha<=0.01 passthrough or uPrev2Idx!=uNextIdx hazard guard"
+    print("[PASS] Source invariants verified (8-slot ring buffer, delayed-slot anchor lock, s_samplers[5] anti-flicker, 7x7 DP4a attention, dynamic MFG, slot pacing + telemetry)")
 
 
 def run_cpp_unit_tests() -> None:

@@ -629,11 +629,11 @@ struct VulkanOutput_t
 	gamescope::OwningRc<CVulkanTexture> nisUsmImage;
 
 	// Frame generation history ring (overlay-free base game frames) + reduced-res flow & interp RT
-	static constexpr uint32_t kFrameGenHistorySlots = 6u;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenHistory;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma8;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma16;
+	static constexpr uint32_t kFrameGenHistorySlots = 8u;
+	std::array<gamescope::OwningRc<CVulkanTexture>, kFrameGenHistorySlots> frameGenHistory;
+	std::array<gamescope::OwningRc<CVulkanTexture>, kFrameGenHistorySlots> frameGenLuma;
+	std::array<gamescope::OwningRc<CVulkanTexture>, kFrameGenHistorySlots> frameGenLuma8;
+	std::array<gamescope::OwningRc<CVulkanTexture>, kFrameGenHistorySlots> frameGenLuma16;
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenFlow;
 	gamescope::OwningRc<CVulkanTexture> frameGenMeta;
 	gamescope::OwningRc<CVulkanTexture> frameGenMlMask;
