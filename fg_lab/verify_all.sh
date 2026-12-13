@@ -196,6 +196,12 @@ run_check "cpu_unit_ml_refiner_and_scenecut" python3 -B fg_lab/test_ml_refiner_a
 run_check "cpu_unit_mfg_and_hud" python3 -B fg_lab/test_mfg_and_hud.py --self-test
 run_check "cpu_unit_disocclusion_and_nn_dp4a" python3 -B fg_lab/test_disocclusion_and_nn_dp4a.py --self-test
 run_check "cpu_unit_three_frame_and_dynamic_mfg" python3 -B fg_lab/test_3frame_and_dynamic_mfg.py --self-test
+run_check "cpu_unit_pacing_sim" python3 -B fg_lab/test_pacing_sim.py
+run_check "cpu_unit_fg_pacing" bash -c "
+  set -e
+  g++ -O2 -DNDEBUG -std=c++20 -Wall -Wextra -Werror -Isrc fg_lab/test_fg_pacing_unit.cpp -o '$TMP_DIR/test_fg_pacing_unit'
+  '$TMP_DIR/test_fg_pacing_unit'
+"
 
 # (f) Collect machine info
 CPU_INFO="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs || echo unknown)"

@@ -309,6 +309,12 @@ struct FrameInfo_t
 	bool bFrameGenSynthetic = false;
 	bool bFrameGenNewRealFrame = false;
 	float flFrameGenAlpha = 0.5f;
+	bool bFrameGenUseSlotPair = false;
+	uint32_t uFrameGenWriteSlot = 0;
+	uint32_t uFrameGenPrevSlot = 0;
+	uint32_t uFrameGenCurrSlot = 0;
+	uint64_t ulFrameGenPrevId = 0;
+	uint64_t ulFrameGenCurrId = 0;
 	bool applyOutputColorMgmt; // drm only
 	EOTF outputEncodingEOTF;
 
@@ -623,10 +629,11 @@ struct VulkanOutput_t
 	gamescope::OwningRc<CVulkanTexture> nisUsmImage;
 
 	// Frame generation history ring (overlay-free base game frames) + reduced-res flow & interp RT
-	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenHistory;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma8;
-	std::array<gamescope::OwningRc<CVulkanTexture>, 3> frameGenLuma16;
+	static constexpr uint32_t kFrameGenHistorySlots = 6u;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenHistory;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma8;
+	std::array<gamescope::OwningRc<CVulkanTexture>, 6> frameGenLuma16;
 	std::array<gamescope::OwningRc<CVulkanTexture>, 2> frameGenFlow;
 	gamescope::OwningRc<CVulkanTexture> frameGenMeta;
 	gamescope::OwningRc<CVulkanTexture> frameGenMlMask;
@@ -636,6 +643,8 @@ struct VulkanOutput_t
 	uint32_t nFrameGenFlowIdx = 0;
 	uint64_t ulFrameGenHistoryEpoch = 0;
 	uint64_t ulFrameGenFlowEpoch = 0;
+	uint64_t ulFrameGenFlowPrevId = UINT64_MAX;
+	uint64_t ulFrameGenFlowCurrId = UINT64_MAX;
 	bool bFrameGenFlowValid = false;
 	bool bFrameGenPrevFlowValid = false;
 	bool bFrameGenHistoryValid = false;

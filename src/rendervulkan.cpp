@@ -3765,18 +3765,17 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	const uint32_t uFlowW = std::max( 1u, ( width + uDiv - 1u ) / uDiv );
 	const uint32_t uFlowH = std::max( 1u, ( height + uDiv - 1u ) / uDiv );
 
-	if ( g_output.frameGenHistory[0] != nullptr
-			&& g_output.frameGenHistory[1] != nullptr
-			&& g_output.frameGenHistory[2] != nullptr
-			&& g_output.frameGenLuma[0] != nullptr
-			&& g_output.frameGenLuma[1] != nullptr
-			&& g_output.frameGenLuma[2] != nullptr
-			&& g_output.frameGenLuma8[0] != nullptr
-			&& g_output.frameGenLuma8[1] != nullptr
-			&& g_output.frameGenLuma8[2] != nullptr
-			&& g_output.frameGenLuma16[0] != nullptr
-			&& g_output.frameGenLuma16[1] != nullptr
-			&& g_output.frameGenLuma16[2] != nullptr
+	bool bAllHistReady = true;
+	for ( uint32_t i = 0; i < VulkanOutput_t::kFrameGenHistorySlots; i++ )
+	{
+		if ( g_output.frameGenHistory[i] == nullptr || g_output.frameGenLuma[i] == nullptr ||
+		     g_output.frameGenLuma8[i] == nullptr || g_output.frameGenLuma16[i] == nullptr )
+		{
+			bAllHistReady = false;
+			break;
+		}
+	}
+	if ( bAllHistReady
 			&& g_output.frameGenFlow[0] != nullptr
 			&& g_output.frameGenFlow[1] != nullptr
 			&& g_output.frameGenMeta != nullptr
@@ -3801,13 +3800,13 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	g_output.nFrameGenHistoryCount = 0;
 	g_output.bFrameGenHistoryValid = false;
 
-	for ( uint32_t i = 0; i < 3; i++ )
+	for ( uint32_t i = 0; i < VulkanOutput_t::kFrameGenHistorySlots; i++ )
 	{
 		g_output.frameGenHistory[i] = new CVulkanTexture();
 		if ( !g_output.frameGenHistory[i]->BInit( width, height, 1u, uFormat, createFlags, nullptr ) )
 		{
 			vk_log.errorf( "failed to create framegen history texture %u", i );
-			g_output.frameGenHistory[0] = g_output.frameGenHistory[1] = g_output.frameGenHistory[2] = nullptr;
+			for ( auto &t : g_output.frameGenHistory ) t = nullptr;
 			return false;
 		}
 	}
@@ -3816,7 +3815,7 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	const uint32_t uLuma8H  = std::max( 1u, ( uFlowH + 1u ) / 2u );
 	const uint32_t uLuma16W = std::max( 1u, ( uLuma8W + 1u ) / 2u );
 	const uint32_t uLuma16H = std::max( 1u, ( uLuma8H + 1u ) / 2u );
-	for ( uint32_t i = 0; i < 3; i++ )
+	for ( uint32_t i = 0; i < VulkanOutput_t::kFrameGenHistorySlots; i++ )
 	{
 		g_output.frameGenLuma[i] = new CVulkanTexture();
 		g_output.frameGenLuma8[i] = new CVulkanTexture();
@@ -3826,9 +3825,9 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 		     !g_output.frameGenLuma16[i]->BInit( uLuma16W, uLuma16H, 1u, DRM_FORMAT_GR88, createFlags, nullptr ) )
 		{
 			vk_log.errorf( "failed to create framegen RG8 pyramid textures %u", i );
-			g_output.frameGenLuma[0] = g_output.frameGenLuma[1] = g_output.frameGenLuma[2] = nullptr;
-			g_output.frameGenLuma8[0] = g_output.frameGenLuma8[1] = g_output.frameGenLuma8[2] = nullptr;
-			g_output.frameGenLuma16[0] = g_output.frameGenLuma16[1] = g_output.frameGenLuma16[2] = nullptr;
+			for ( auto &t : g_output.frameGenLuma ) t = nullptr;
+			for ( auto &t : g_output.frameGenLuma8 ) t = nullptr;
+			for ( auto &t : g_output.frameGenLuma16 ) t = nullptr;
 			return false;
 		}
 	}
@@ -3836,6 +3835,8 @@ static bool update_framegen_images( uint32_t width, uint32_t height, uint32_t uF
 	g_output.nFrameGenFlowIdx = 0;
 	g_output.ulFrameGenHistoryEpoch = 0;
 	g_output.ulFrameGenFlowEpoch = 0;
+	g_output.ulFrameGenFlowPrevId = UINT64_MAX;
+	g_output.ulFrameGenFlowCurrId = UINT64_MAX;
 	g_output.bFrameGenFlowValid = false;
 	g_output.bFrameGenPrevFlowValid = false;
 	for ( uint32_t i = 0; i < 2; i++ )
@@ -5723,8 +5724,41 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		if ( update_framegen_images( uGameW, uGameH, uGameFmt ) )
 		{
 			const uint32_t uDebugMode = uint32_t( g_eFrameGenDebug.load() );
+			auto fnDispatchFlowPass = [&]( CVulkanCmdBuffer *pFlowCmd, uint32_t uFlowPrevIdx, uint32_t uFlowCurrIdx )
+			{
+				const uint32_t uPrevFlowIdx = g_output.nFrameGenFlowIdx;
+				const uint32_t uDstFlowIdx = uPrevFlowIdx ^ 1u;
+				const uint32_t uFlowW = g_output.frameGenFlow[ uDstFlowIdx ]->width();
+				const uint32_t uFlowH = g_output.frameGenFlow[ uDstFlowIdx ]->height();
+				const uint32_t uFlowDiv = ( g_nFrameGenFlowDiv.load() >= 4 ) ? 4u : 2u;
 
-			if ( !frameInfo->bFrameGenSynthetic )
+				pFlowCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_FLOW ) );
+				pFlowCmd->bindTarget( g_output.frameGenFlow[ uDstFlowIdx ] );
+				pFlowCmd->bindAuxTarget( g_output.frameGenMeta );
+				pFlowCmd->bindTexture( 0, g_output.frameGenLuma[ uFlowPrevIdx ] ); pFlowCmd->setTextureSrgb( 0, false ); pFlowCmd->setSamplerUnnormalized( 0, false ); pFlowCmd->setSamplerNearest( 0, false );
+				pFlowCmd->bindTexture( 1, g_output.frameGenLuma[ uFlowCurrIdx ] ); pFlowCmd->setTextureSrgb( 1, false ); pFlowCmd->setSamplerUnnormalized( 1, false ); pFlowCmd->setSamplerNearest( 1, false );
+				pFlowCmd->bindTexture( 2, g_output.frameGenFlow[ uPrevFlowIdx ] ); pFlowCmd->setTextureSrgb( 2, false ); pFlowCmd->setSamplerUnnormalized( 2, false ); pFlowCmd->setSamplerNearest( 2, false );
+				pFlowCmd->bindTexture( 3, g_output.frameGenLuma8[ uFlowPrevIdx ] ); pFlowCmd->setTextureSrgb( 3, false ); pFlowCmd->setSamplerUnnormalized( 3, false ); pFlowCmd->setSamplerNearest( 3, false );
+				pFlowCmd->bindTexture( 4, g_output.frameGenLuma8[ uFlowCurrIdx ] ); pFlowCmd->setTextureSrgb( 4, false ); pFlowCmd->setSamplerUnnormalized( 4, false ); pFlowCmd->setSamplerNearest( 4, false );
+				pFlowCmd->bindTexture( 5, g_output.frameGenLuma16[ uFlowPrevIdx ] ); pFlowCmd->setTextureSrgb( 5, false ); pFlowCmd->setSamplerUnnormalized( 5, false ); pFlowCmd->setSamplerNearest( 5, false );
+				pFlowCmd->bindTexture( 6, g_output.frameGenLuma16[ uFlowCurrIdx ] ); pFlowCmd->setTextureSrgb( 6, false ); pFlowCmd->setSamplerUnnormalized( 6, false ); pFlowCmd->setSamplerNearest( 6, false );
+				for ( uint32_t i = 7; i < VKR_SAMPLER_SLOTS; i++ ) pFlowCmd->bindTexture( i, nullptr );
+				pFlowCmd->uploadConstants<FrameGenFlowPushData_t>( uFlowW, uFlowH, uGameW, uGameH, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uFlowDiv, g_output.bFrameGenFlowValid ? 1u : 0u );
+				pFlowCmd->dispatch( div_roundup( uFlowW, 8 ), div_roundup( uFlowH, 8 ) );
+				pFlowCmd->bindAuxTarget( nullptr );
+
+				g_output.bFrameGenPrevFlowValid = g_output.bFrameGenFlowValid;
+				g_output.nFrameGenFlowIdx = uDstFlowIdx;
+				g_output.ulFrameGenFlowEpoch = g_output.ulFrameGenHistoryEpoch;
+				g_output.ulFrameGenFlowPrevId = frameInfo->bFrameGenUseSlotPair ? frameInfo->ulFrameGenPrevId : UINT64_MAX;
+				g_output.ulFrameGenFlowCurrId = frameInfo->bFrameGenUseSlotPair ? frameInfo->ulFrameGenCurrId : UINT64_MAX;
+				g_output.bFrameGenFlowValid = true;
+				g_uFrameGenPass1Dispatches.fetch_add( 1, std::memory_order_relaxed );
+			};
+
+			// Only advance the 3-frame history ring buffer on genuinely new real game frames (or cold start).
+			// Cursor / overlay repaints between game frames must NOT push duplicate frames into history!
+			if ( frameInfo->bFrameGenNewRealFrame || !g_output.bFrameGenHistoryValid )
 			{
 				// LEVEL 2: Submit Pass 1 (History Copy + 3-Level Pyramid + Optional Flow) in its own command buffer
 				// immediately on the GPU timeline semaphore so Intel UHD starts crunching while CPU builds main composite!
@@ -5732,7 +5766,10 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				if ( frameInfo->layers.get( 0 ).acquirePoint )
 					prepCmd->AddDependency( frameInfo->layers.get( 0 ).acquirePoint->GetTimeline()->ToVkSemaphore(), frameInfo->layers.get( 0 ).acquirePoint->GetPoint() );
 
-				const uint32_t uNextIdx = ( g_output.nFrameGenHistoryCount == 0 ) ? 0u : ( ( g_output.nFrameGenHistoryIdx + 1u ) % 3u );
+				constexpr uint32_t kHistSlots = VulkanOutput_t::kFrameGenHistorySlots;
+				const uint32_t uNextIdx = frameInfo->bFrameGenUseSlotPair
+					? ( frameInfo->uFrameGenWriteSlot % kHistSlots )
+					: ( ( g_output.nFrameGenHistoryCount == 0 ) ? 0u : ( ( g_output.nFrameGenHistoryIdx + 1u ) % kHistSlots ) );
 				auto dstHistory = g_output.frameGenHistory[ uNextIdx ];
 
 				if ( pGameTex->format() == dstHistory->format() )
@@ -5780,47 +5817,23 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 				g_output.nFrameGenHistoryIdx = uNextIdx;
 				g_output.ulFrameGenHistoryEpoch++;
-				if ( g_output.nFrameGenHistoryCount < 3 )
+				if ( g_output.nFrameGenHistoryCount < kHistSlots )
 					g_output.nFrameGenHistoryCount++;
 				g_output.bFrameGenHistoryValid = true;
 
-				const bool bEmitMidpointNow = frameInfo->bFrameGenNewRealFrame && g_output.nFrameGenHistoryCount >= 2 && frameInfo->flFrameGenAlpha < 0.99f;
+				const uint32_t uCurrIdx  = frameInfo->bFrameGenUseSlotPair ? ( frameInfo->uFrameGenCurrSlot % kHistSlots ) : g_output.nFrameGenHistoryIdx;
+				const uint32_t uPrevIdx  = frameInfo->bFrameGenUseSlotPair ? ( frameInfo->uFrameGenPrevSlot % kHistSlots ) : ( ( uCurrIdx + kHistSlots - 1u ) % kHistSlots );
+				const uint32_t uPrev2Idx = ( uPrevIdx + kHistSlots - 1u ) % kHistSlots;
+				const bool bEmitMidpointNow = frameInfo->bFrameGenNewRealFrame && g_output.nFrameGenHistoryCount >= 2 && frameInfo->flFrameGenAlpha < 0.99f && ( !frameInfo->bFrameGenUseSlotPair || uPrevIdx != uCurrIdx );
 				const uint32_t uShaderMode = uint32_t( frameInfo->eFrameGenMode );
-				const bool bNeedsFlow = bEmitMidpointNow && ( ( uShaderMode == uint32_t( GamescopeFrameGenMode::OPTICAL_FLOW ) ) || ( uDebugMode != 0u ) );
-				const uint32_t uCurrIdx  = g_output.nFrameGenHistoryIdx;
-				const uint32_t uPrevIdx  = ( uCurrIdx + 2u ) % 3u;
-				const uint32_t uPrev2Idx = ( uCurrIdx + 1u ) % 3u;
+				const bool bFlowCachedForPair = frameInfo->bFrameGenUseSlotPair && g_output.bFrameGenFlowValid &&
+					( g_output.ulFrameGenFlowPrevId == frameInfo->ulFrameGenPrevId ) &&
+					( g_output.ulFrameGenFlowCurrId == frameInfo->ulFrameGenCurrId );
+				const bool bNeedsFlow = bEmitMidpointNow && !bFlowCachedForPair && ( ( uShaderMode == uint32_t( GamescopeFrameGenMode::OPTICAL_FLOW ) ) || ( uDebugMode != 0u ) );
 
 				// Pass 1B (Flow) runs inside prepCmd on the GPU timeline immediately!
 				if ( bNeedsFlow )
-				{
-					const uint32_t uPrevFlowIdx = g_output.nFrameGenFlowIdx;
-					const uint32_t uDstFlowIdx = uPrevFlowIdx ^ 1u;
-					const uint32_t uFlowW = g_output.frameGenFlow[ uDstFlowIdx ]->width();
-					const uint32_t uFlowH = g_output.frameGenFlow[ uDstFlowIdx ]->height();
-					const uint32_t uFlowDiv = ( g_nFrameGenFlowDiv.load() >= 4 ) ? 4u : 2u;
-
-					prepCmd->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN_FLOW ) );
-					prepCmd->bindTarget( g_output.frameGenFlow[ uDstFlowIdx ] );
-					prepCmd->bindAuxTarget( g_output.frameGenMeta );
-					prepCmd->bindTexture( 0, g_output.frameGenLuma[ uPrevIdx ] ); prepCmd->setTextureSrgb( 0, false ); prepCmd->setSamplerUnnormalized( 0, false ); prepCmd->setSamplerNearest( 0, false );
-					prepCmd->bindTexture( 1, g_output.frameGenLuma[ uCurrIdx ] ); prepCmd->setTextureSrgb( 1, false ); prepCmd->setSamplerUnnormalized( 1, false ); prepCmd->setSamplerNearest( 1, false );
-					prepCmd->bindTexture( 2, g_output.frameGenFlow[ uPrevFlowIdx ] ); prepCmd->setTextureSrgb( 2, false ); prepCmd->setSamplerUnnormalized( 2, false ); prepCmd->setSamplerNearest( 2, false );
-					prepCmd->bindTexture( 3, g_output.frameGenLuma8[ uPrevIdx ] ); prepCmd->setTextureSrgb( 3, false ); prepCmd->setSamplerUnnormalized( 3, false ); prepCmd->setSamplerNearest( 3, false );
-					prepCmd->bindTexture( 4, g_output.frameGenLuma8[ uCurrIdx ] ); prepCmd->setTextureSrgb( 4, false ); prepCmd->setSamplerUnnormalized( 4, false ); prepCmd->setSamplerNearest( 4, false );
-					prepCmd->bindTexture( 5, g_output.frameGenLuma16[ uPrevIdx ] ); prepCmd->setTextureSrgb( 5, false ); prepCmd->setSamplerUnnormalized( 5, false ); prepCmd->setSamplerNearest( 5, false );
-					prepCmd->bindTexture( 6, g_output.frameGenLuma16[ uCurrIdx ] ); prepCmd->setTextureSrgb( 6, false ); prepCmd->setSamplerUnnormalized( 6, false ); prepCmd->setSamplerNearest( 6, false );
-					for ( uint32_t i = 7; i < VKR_SAMPLER_SLOTS; i++ ) prepCmd->bindTexture( i, nullptr );
-					prepCmd->uploadConstants<FrameGenFlowPushData_t>( uFlowW, uFlowH, uGameW, uGameH, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uFlowDiv, g_output.bFrameGenFlowValid ? 1u : 0u );
-					prepCmd->dispatch( div_roundup( uFlowW, 8 ), div_roundup( uFlowH, 8 ) );
-					prepCmd->bindAuxTarget( nullptr );
-
-					g_output.bFrameGenPrevFlowValid = g_output.bFrameGenFlowValid;
-					g_output.nFrameGenFlowIdx = uDstFlowIdx;
-					g_output.ulFrameGenFlowEpoch = g_output.ulFrameGenHistoryEpoch;
-					g_output.bFrameGenFlowValid = true;
-					g_uFrameGenPass1Dispatches.fetch_add( 1, std::memory_order_relaxed );
-				}
+					fnDispatchFlowPass( prepCmd.get(), uPrevIdx, uCurrIdx );
 
 				if ( oFgPrepSlot ) FgPrepTimingMark( prepCmd.get(), *oFgPrepSlot, 3 );
 				bool bRanMlRefiner = false;
@@ -5905,18 +5918,31 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 			}
 			else if ( g_output.bFrameGenHistoryValid )
 			{
-				const uint32_t uCurrIdx  = g_output.nFrameGenHistoryIdx;
-				const uint32_t uPrevIdx  = ( g_output.nFrameGenHistoryCount >= 2 ) ? ( ( uCurrIdx + 2u ) % 3u ) : uCurrIdx;
-				const uint32_t uPrev2Idx = ( g_output.nFrameGenHistoryCount >= 3 ) ? ( ( uCurrIdx + 1u ) % 3u ) : uPrevIdx;
-				if ( frameInfo->flFrameGenAlpha >= 0.99f || g_output.nFrameGenHistoryCount < 2 )
+				constexpr uint32_t kHistSlots = VulkanOutput_t::kFrameGenHistorySlots;
+				const uint32_t uCurrIdx  = frameInfo->bFrameGenUseSlotPair ? ( frameInfo->uFrameGenCurrSlot % kHistSlots ) : g_output.nFrameGenHistoryIdx;
+				const uint32_t uPrevIdx  = frameInfo->bFrameGenUseSlotPair
+					? ( frameInfo->uFrameGenPrevSlot % kHistSlots )
+					: ( ( g_output.nFrameGenHistoryCount >= 2 ) ? ( ( uCurrIdx + kHistSlots - 1u ) % kHistSlots ) : uCurrIdx );
+				const uint32_t uPrev2Idx = ( g_output.nFrameGenHistoryCount >= 3 ) ? ( ( uPrevIdx + kHistSlots - 1u ) % kHistSlots ) : uPrevIdx;
+				if ( frameInfo->flFrameGenAlpha >= 0.99f || g_output.nFrameGenHistoryCount < 2 || uPrevIdx == uCurrIdx )
 				{
-					// Monotonic real anchor frame N+1: ZERO flow, ZERO warp — straight into native FSR/RCAS + live overlays!
+					// Monotonic real anchor frame: ZERO flow, ZERO warp — straight into native FSR/RCAS + live overlays!
 					localFrameInfo.layers.get( 0 ).tex = g_output.frameGenHistory[ uCurrIdx ];
 				}
 				else
 				{
-					// 3x/4x MFG intermediate sub-frame: reuse epoch-cached flow field and warp at game res!
+					// Slot-pair or 3x/4x MFG intermediate sub-frame: reuse cached flow if same (prev, curr) pair,
+					// otherwise compute Pass 1B flow on demand for the newly active delayed pair!
 					const uint32_t uShaderMode = uint32_t( frameInfo->eFrameGenMode );
+					const bool bNeedSlotFlow = frameInfo->bFrameGenUseSlotPair &&
+						( ( uShaderMode == uint32_t( GamescopeFrameGenMode::OPTICAL_FLOW ) ) || ( uDebugMode != 0u ) ) &&
+						!( g_output.bFrameGenFlowValid && g_output.ulFrameGenFlowPrevId == frameInfo->ulFrameGenPrevId && g_output.ulFrameGenFlowCurrId == frameInfo->ulFrameGenCurrId );
+					if ( bNeedSlotFlow )
+					{
+						fnDispatchFlowPass( cmdBuffer.get(), uPrevIdx, uCurrIdx );
+						VkMemoryBarrier slotFlowBarrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
+						g_device.vk.CmdPipelineBarrier( cmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &slotFlowBarrier, 0, nullptr, 0, nullptr );
+					}
 					cmdBuffer->bindPipeline( g_device.pipeline( SHADER_TYPE_FRAMEGEN ) );
 					cmdBuffer->bindTarget( g_output.frameGenInterp );
 					cmdBuffer->bindTexture( 0, g_output.frameGenHistory[ uPrevIdx ] ); cmdBuffer->setTextureSrgb( 0, true ); cmdBuffer->setSamplerUnnormalized( 0, false ); cmdBuffer->setSamplerNearest( 0, false );

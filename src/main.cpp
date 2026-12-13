@@ -97,6 +97,7 @@ const struct option *gamescope_options = (struct option[]){
 	{ "frame-gen-ml-ultra", no_argument, nullptr, 0 },
 	{ "frame-gen-ml-transformer", no_argument, nullptr, 0 },
 	{ "frame-gen-target-fps", required_argument, nullptr, 0 },
+	{ "frame-gen-pacing", required_argument, nullptr, 0 },
 	{ "frame-gen-ml-weights", required_argument, nullptr, 0 },
 	{ "rt", no_argument, nullptr, 0 },
 	{ "prefer-vk-device", required_argument, 0 },
@@ -399,6 +400,7 @@ std::atomic<bool> g_bFrameGenMlRefiner{ false };
 std::atomic<bool> g_bFrameGenMlUltra{ false };
 std::atomic<bool> g_bFrameGenMlTransformer{ false };
 std::atomic<int> g_nFrameGenTargetFps{ 0 };
+std::atomic<uint32_t> g_uFrameGenPacingMode{ 0u }; // 0=legacy (default), 1=slots
 const char *g_sFrameGenMlWeightsDir = nullptr;
 std::atomic<bool> g_bFrameGenSceneCutPending{ false };
 std::atomic<uint64_t> g_uFrameGenPass1Dispatches{ 0 };
@@ -1062,18 +1064,26 @@ int main(int argc, char **argv)
 					g_bFrameGenForceVsync = false;
 				} else if (strcmp(opt_name, "frame-gen-ml-refiner") == 0) {
 					g_bFrameGenMlRefiner.store( true );
+					g_bFrameGenAutoBudget = true;
 				} else if (strcmp(opt_name, "frame-gen-ml-ultra") == 0) {
 					g_bFrameGenMlRefiner.store( true );
 					g_bFrameGenMlUltra.store( true );
+					g_bFrameGenAutoBudget = true;
 				} else if (strcmp(opt_name, "frame-gen-ml-transformer") == 0) {
 					g_bFrameGenMlRefiner.store( true );
 					g_bFrameGenMlUltra.store( true );
 					g_bFrameGenMlTransformer.store( true );
+					g_bFrameGenAutoBudget = true;
 				} else if (strcmp(opt_name, "frame-gen-target-fps") == 0) {
 					if ( strcmp( optarg, "auto" ) == 0 )
 						g_nFrameGenTargetFps.store( -1 );
 					else
 						g_nFrameGenTargetFps.store( std::clamp( parse_integer( optarg, opt_name ), 30, 480 ) );
+				} else if (strcmp(opt_name, "frame-gen-pacing") == 0) {
+					if ( strcmp( optarg, "slots" ) == 0 )
+						g_uFrameGenPacingMode.store( 1u );
+					else
+						g_uFrameGenPacingMode.store( 0u );
 				} else if (strcmp(opt_name, "frame-gen-ml-weights") == 0) {
 					g_sFrameGenMlWeightsDir = optarg;
 				} else if (strcmp(opt_name, "rt") == 0) {

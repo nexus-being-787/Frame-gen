@@ -230,6 +230,7 @@ extern std::atomic<bool> g_bFrameGenMlRefiner;
 extern std::atomic<bool> g_bFrameGenMlUltra;
 extern std::atomic<bool> g_bFrameGenMlTransformer;
 extern std::atomic<int> g_nFrameGenTargetFps;
+extern std::atomic<uint32_t> g_uFrameGenPacingMode; // 0=legacy, 1=slots
 extern const char *g_sFrameGenMlWeightsDir;
 extern std::atomic<bool> g_bFrameGenSceneCutPending;
 extern std::atomic<float> g_flLastFrameGenFlowMs;

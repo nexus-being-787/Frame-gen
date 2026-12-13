@@ -399,6 +399,24 @@ public:
         }
     }
 
+    void RecordSlotPacing( double flStepErrMs, double flDelayDMs, bool bRepeat, bool bSlotsMode )
+    {
+        std::scoped_lock lock( m_mutex );
+        m_bSlotPacingActive = bSlotsMode;
+        m_uSlotPacingSamples++;
+        if ( bRepeat )
+            m_uSlotPacingRepeats++;
+        if ( std::isfinite( flDelayDMs ) )
+            m_flSlotDelayDSum += flDelayDMs;
+        if ( std::isfinite( flStepErrMs ) )
+        {
+            const double flDelta = flStepErrMs - m_flSlotStepErrMean;
+            m_flSlotStepErrMean += flDelta / double( m_uSlotPacingSamples );
+            const double flDelta2 = flStepErrMs - m_flSlotStepErrMean;
+            m_flSlotStepErrM2 += flDelta * flDelta2;
+        }
+    }
+
     void RecordJitLatency( float flSavedMs, float flEmaClientMs, float flJitDelayMs )
     {
         std::scoped_lock lock( m_mutex );
@@ -532,6 +550,14 @@ public:
             "    \"stats_cpu_us_avg\": %.2f,\n"
             "    \"stats_cpu_us_p99\": %.2f\n"
             "  },\n"
+            "  \"slot_pacing\": {\n"
+            "    \"pacing_mode\": \"%s\",\n"
+            "    \"samples\": %llu,\n"
+            "    \"step_err_std_ms\": %.3f,\n"
+            "    \"repeat_count\": %llu,\n"
+            "    \"repeat_rate\": %.4f,\n"
+            "    \"mean_delay_d_ms\": %.3f\n"
+            "  },\n"
             "  \"low_latency_jit\": {\n"
             "    \"enabled\": %s,\n"
             "    \"samples\": %zu,\n"
@@ -581,6 +607,12 @@ public:
             m_bLastReadbackCached ? "true" : "false",
             flowCpuStats.mean,
             flowCpuStats.p99,
+            m_bSlotPacingActive ? "slots" : "legacy",
+            (unsigned long long)m_uSlotPacingSamples,
+            ( m_uSlotPacingSamples > 1 ) ? std::sqrt( m_flSlotStepErrM2 / double( m_uSlotPacingSamples ) ) : 0.0,
+            (unsigned long long)m_uSlotPacingRepeats,
+            ( m_uSlotPacingSamples > 0 ) ? ( double( m_uSlotPacingRepeats ) / double( m_uSlotPacingSamples ) ) : 0.0,
+            ( m_uSlotPacingSamples > 0 ) ? ( m_flSlotDelayDSum / double( m_uSlotPacingSamples ) ) : 0.0,
             m_bJitLowLatencySeen ? "true" : "false",
             jitSavedStats.samples,
             jitSavedStats.mean,
@@ -716,6 +748,12 @@ private:
     uint64_t m_uFlowSampledTotal = 0;
     bool m_bLastReadbackCached = false;
     std::vector<double> m_vFlowCpuUs;
+    bool     m_bSlotPacingActive  = false;
+    uint64_t m_uSlotPacingSamples = 0;
+    uint64_t m_uSlotPacingRepeats = 0;
+    double   m_flSlotDelayDSum    = 0.0;
+    double   m_flSlotStepErrMean  = 0.0;
+    double   m_flSlotStepErrM2    = 0.0;
     bool m_bJitLowLatencySeen = false;
     double m_flLastEmaClientMs = 0.0;
     std::vector<double> m_vJitSavedMs;

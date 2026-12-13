@@ -53,9 +53,9 @@ def verify_source_invariants() -> None:
     hr = (REPO_ROOT / "fg_lab" / "fg_headless_runner.cpp").read_text()
 
     # 1. 3-frame ring buffer in rendervulkan.hpp/cpp & fg_headless_runner.cpp
-    assert ", 3> frameGenHistory;" in rh and ", 3> frameGenLuma;" in rh, \
+    assert ", 6> frameGenHistory;" in rh and ", 6> frameGenLuma;" in rh, \
         "src/rendervulkan.hpp missing 3-frame ring buffer [3]"
-    assert "nFrameGenHistoryIdx + 1u ) % 3u" in rv and "uPrev2Idx" in rv, \
+    assert "kHistSlots" in rv and "uPrev2Idx" in rv and "bFlowCachedForPair" in rv, \
         "src/rendervulkan.cpp missing modulo-3 ring-buffer advance"
     assert "imgHist[3]" in hr and "prev2HistIdx" in hr, \
         "fg_lab/fg_headless_runner.cpp missing 3-frame ring buffer"
@@ -77,7 +77,16 @@ def verify_source_invariants() -> None:
     assert "g_nFrameGenTargetFps" in sc and "FgComputeDynamicMult" in sc, \
         "src/steamcompmgr.cpp missing dynamic refresh-target FgComputeDynamicMult wiring"
 
-    print("[PASS] Source invariants verified (3-frame ring buffer, s_samplers[5] anti-flicker, 7x7 DP4a attention, dynamic MFG)")
+    # 5. Anti-stutter invariants: history ring-buffer guarded by bFrameGenNewRealFrame,
+    #    and monotonic sub-frame deferral preserving hasRepaint across VBlanks
+    assert "if ( frameInfo->bFrameGenNewRealFrame || !g_output.bFrameGenHistoryValid )" in rv, \
+        "src/rendervulkan.cpp must gate history updates on bFrameGenNewRealFrame so cursor/overlay repaints do not corrupt history"
+    assert "bDeferHasRepaint" in sc and "s_nFrameGenDeferredRealVBlanks" in sc and "s_nLastSyncedOutputRefresh" in sc, \
+        "src/steamcompmgr.cpp missing monotonic sub-frame deferral or refresh-rate cadence re-sync"
+
+    assert '"frame-gen-pacing"' in mc and "g_uFrameGenPacingMode" in mc, "src/main.cpp missing --frame-gen-pacing CLI flag"
+    assert "CFgSlotScheduler" in sc and "content_time_error_ms" in sc, "src/steamcompmgr.cpp missing CFgSlotScheduler or Step D CSV telemetry"
+    print("[PASS] Source invariants verified (6-slot ring buffer, s_samplers[5] anti-flicker, 7x7 DP4a attention, dynamic MFG, slot pacing + telemetry)")
 
 
 def run_cpp_unit_tests() -> None:

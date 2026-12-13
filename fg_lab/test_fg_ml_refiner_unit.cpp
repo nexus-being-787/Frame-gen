@@ -330,6 +330,8 @@ static void TestFlowRefineNetAndJitPacer()
 
     // Verify low_latency_jit JSON section
     CFgTelemetryTracker tr;
+    tr.RecordSlotPacing( 0.45, 42.5, false, true );
+    tr.RecordSlotPacing( -0.35, 43.0, false, true );
     tr.RecordJitLatency( d4x + disp120Ms, pacer.flEmaClientFrameMs, d4x );
     const std::string jsonPath = ( std::filesystem::temp_directory_path() / "fg_jit_telemetry_unit.json" ).string();
     CHECK( tr.FlushJson( jsonPath.c_str(), true, "wayland", false ) );
@@ -338,6 +340,8 @@ static void TestFlowRefineNetAndJitPacer()
     std::filesystem::remove( jsonPath );
     CHECK( content.find( "\"low_latency_jit\"" ) != std::string::npos );
     CHECK( content.find( "\"avg_saved_latency_ms\"" ) != std::string::npos );
+    CHECK( content.find( "\"slot_pacing\"" ) != std::string::npos );
+    CHECK( content.find( "\"pacing_mode\": \"slots\"" ) != std::string::npos );
 }
 
 static void TestThreeFrameTransformerAndDynamicMult()

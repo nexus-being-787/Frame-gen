@@ -98,6 +98,7 @@ void FgTelemetryRecordGpuPassMs( float flLumaMs, float flPyramidMs, float flFlow
 		s_fgTelemetry.RecordGpuPassMs( flLumaMs, flPyramidMs, flFlowMs, flWarpMs, flMlRefinerMs );
 }
 #include "fg_ml_refiner.hpp"
+#include "fg_pacing.hpp"
 static FgJitInputPacer_t s_fgJitPacer{};
 
 void FgTelemetryRecordFlowStats( const FgFlowFrameStats_t &st )
@@ -1279,8 +1280,17 @@ static void _update_app_target_refresh_cycle()
 		if ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF && g_nSteamCompMgrTargetFPS == 0 )
 		{
 			const int nDisplayHz = std::max( 30, gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
-			const int nMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
-			g_nSteamCompMgrTargetFPS = std::max( 15, nDisplayHz / nMult );
+			const int nTargetFpsCfg = g_nFrameGenTargetFps.load();
+			if ( nTargetFpsCfg != 0 )
+			{
+				const int nTargetHz = ( nTargetFpsCfg < 0 ) ? nDisplayHz : nTargetFpsCfg;
+				g_nSteamCompMgrTargetFPS = std::max( 30, nTargetHz );
+			}
+			else
+			{
+				const int nMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
+				g_nSteamCompMgrTargetFPS = std::max( 15, nDisplayHz / nMult );
+			}
 		}
 		return;
 	}
@@ -3270,7 +3280,7 @@ gamescope::ConVar<bool> cv_paint_cursor_plane{ "paint_cursor_plane", true };
 gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
 
 static void
-paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGenSynthetic = false, float flFrameGenAlpha = 0.5f, bool bFrameGenNewRealFrame = false )
+paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGenSynthetic = false, float flFrameGenAlpha = 0.5f, bool bFrameGenNewRealFrame = false, bool bFrameGenUseSlotPair = false, uint32_t uFrameGenWriteSlot = 0, uint32_t uFrameGenPrevSlot = 0, uint32_t uFrameGenCurrSlot = 0, uint64_t ulFrameGenPrevId = 0, uint64_t ulFrameGenCurrId = 0 )
 {
 	if ( !pFocus )
 		return;
@@ -3340,6 +3350,12 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGen
 	frameInfo.bFrameGenSynthetic = ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF ) && bFrameGenSynthetic;
 	frameInfo.bFrameGenNewRealFrame = ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF ) && bFrameGenNewRealFrame;
 	frameInfo.flFrameGenAlpha = flFrameGenAlpha;
+	frameInfo.bFrameGenUseSlotPair = ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF ) && bFrameGenUseSlotPair;
+	frameInfo.uFrameGenWriteSlot = uFrameGenWriteSlot;
+	frameInfo.uFrameGenPrevSlot = uFrameGenPrevSlot;
+	frameInfo.uFrameGenCurrSlot = uFrameGenCurrSlot;
+	frameInfo.ulFrameGenPrevId = ulFrameGenPrevId;
+	frameInfo.ulFrameGenCurrId = ulFrameGenCurrId;
 	frameInfo.bFadingOut = fadingOut;
 	frameInfo.eUpscaleFilter = pFocus->eUpscaleFilter;
 	frameInfo.eUpscaleScaler = pFocus->eUpscaleScaler;
@@ -11140,6 +11156,7 @@ steamcompmgr_main(int argc, char **argv)
 			hasRepaint = true;
 
 		bool bPainted = false;
+		bool bDeferHasRepaint = false;
 
 		static int nIgnoredOverlayRepaints = 0;
 		static uint64_t s_ulLastContentPaintTime = 0;
@@ -11324,25 +11341,104 @@ steamcompmgr_main(int argc, char **argv)
 
 			static int s_nFrameGenSubframesRemaining = 0;
 			static int s_nFrameGenCycleMult = 2;
+			static int s_nFrameGenDeferredRealVBlanks = 0;
 			static uint64_t s_ulLastRealFrameNs = 0;
 			static double s_flRealFrameIntervalNs = 33'333'333.0;
+			static gamescope::CFgSlotScheduler s_fgSlotScheduler{};
+			static uint64_t s_ulFgSlotRealSeq = 0;
 			bool bFrameGenSynthetic = false;
 			bool bFrameGenNewRealFrame = false;
+			bool bFrameGenUseSlotPair = false;
+			uint32_t uFrameGenWriteSlot = 0;
+			uint32_t uFrameGenPrevSlot = 0;
+			uint32_t uFrameGenCurrSlot = 0;
+			uint64_t ulFrameGenPrevId = 0;
+			uint64_t ulFrameGenCurrId = 0;
+			double flPacingStepErrMs = 0.0;
+			double flPacingDelayDMs = 0.0;
+			bool bPacingRepeat = false;
+			const bool bUseSlotsPacing = ( g_uFrameGenPacingMode.load() == uint32_t( gamescope::FgPacingMode::SLOTS ) );
 			float flFrameGenAlpha = 1.0f;
 			const int nFrameGenMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
 			const bool bCanFrameGen = ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF ) &&
 				!window_is_steam( pPaintFocus->focusWindow );
 			static int s_nLastSyncedFrameGenMult = -1;
-			if ( bCanFrameGen && nFrameGenMult != s_nLastSyncedFrameGenMult )
+			static int s_nLastSyncedOutputRefresh = -1;
+			static int s_nLastSyncedTargetFps = 0;
+			const int nCurTargetFps = g_nFrameGenTargetFps.load();
+			if ( bCanFrameGen && ( nFrameGenMult != s_nLastSyncedFrameGenMult || g_nOutputRefresh != s_nLastSyncedOutputRefresh || nCurTargetFps != s_nLastSyncedTargetFps ) )
 			{
 				s_nLastSyncedFrameGenMult = nFrameGenMult;
+				s_nLastSyncedOutputRefresh = g_nOutputRefresh;
+				s_nLastSyncedTargetFps = nCurTargetFps;
 				update_app_target_refresh_cycle();
 			}
 
-			if ( bCanFrameGen )
+			if ( bCanFrameGen && bUseSlotsPacing )
 			{
+				if ( g_nOutputRefresh > 1000 )
+					s_fgSlotScheduler.SetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
+				const uint64_t ulNowNs = get_time_in_nanos();
+				const double flNowMs = double( ulNowNs ) / 1e6;
 				if ( hasRepaint && bShouldPaint )
 				{
+					if ( s_ulLastRealFrameNs > 0 && ulNowNs > s_ulLastRealFrameNs )
+					{
+						const double flDeltaNs = double( ulNowNs - s_ulLastRealFrameNs );
+						if ( flDeltaNs >= 8'000'000.0 && flDeltaNs <= 100'000'000.0 )
+							s_flRealFrameIntervalNs = 0.80 * s_flRealFrameIntervalNs + 0.20 * flDeltaNs;
+					}
+					s_ulLastRealFrameNs = ulNowNs;
+					const bool bSceneCut = g_bFrameGenSceneCutPending.exchange( false );
+					uFrameGenWriteSlot = uint32_t( s_ulFgSlotRealSeq % VulkanOutput_t::kFrameGenHistorySlots );
+					s_fgSlotScheduler.OnRealFrameArrival( s_ulFgSlotRealSeq, flNowMs, uFrameGenWriteSlot, bSceneCut );
+					s_ulFgSlotRealSeq++;
+					bFrameGenNewRealFrame = true;
+				}
+				if ( vblank && s_fgSlotScheduler.RingCount() > 0u )
+				{
+					const gamescope::FgSlotDecision_t dec = s_fgSlotScheduler.StepVBlank( flNowMs );
+					if ( dec.bValid )
+					{
+						bFrameGenUseSlotPair = true;
+						uFrameGenPrevSlot = dec.uPrevHistorySlot;
+						uFrameGenCurrSlot = dec.uCurrHistorySlot;
+						ulFrameGenPrevId = dec.ulPrevFrameId;
+						ulFrameGenCurrId = dec.ulCurrFrameId;
+						flFrameGenAlpha = dec.flAlpha;
+						bFrameGenSynthetic = dec.bSynthetic;
+						flPacingStepErrMs = dec.flContentStepErrorMs;
+						flPacingDelayDMs = dec.flDelayDMs;
+						bPacingRepeat = dec.bRepeat;
+						bRepeatFrame = false;
+						bShouldPaint = true;
+					}
+				}
+			}
+			else if ( bCanFrameGen )
+			{
+				// Anti-stutter monotonic cadence: if a sub-frame / real anchor (alpha=1.0) is still pending,
+				// emit it BEFORE consuming an early hasRepaint (preserving hasRepaint for the next VBlank,
+				// up to 2 deferred VBlanks) so real anchor frames are never dropped and heavy Pass 1+2
+				// never fire on back-to-back VBlanks.
+				if ( vblank && s_nFrameGenSubframesRemaining > 0 && ( !hasRepaint || s_nFrameGenDeferredRealVBlanks < 2 ) )
+				{
+					const int nStep = ( s_nFrameGenCycleMult - s_nFrameGenSubframesRemaining ) + 1;
+					flFrameGenAlpha = float( std::clamp( nStep, 1, s_nFrameGenCycleMult ) ) / float( s_nFrameGenCycleMult );
+					s_nFrameGenSubframesRemaining--;
+					bFrameGenSynthetic = true;
+					bFrameGenNewRealFrame = false;
+					bRepeatFrame = false;
+					bShouldPaint = true;
+					if ( hasRepaint )
+					{
+						bDeferHasRepaint = true;
+						s_nFrameGenDeferredRealVBlanks++;
+					}
+				}
+				else if ( hasRepaint && bShouldPaint )
+				{
+					s_nFrameGenDeferredRealVBlanks = 0;
 					const uint64_t ulNowNs = get_time_in_nanos();
 					if ( s_ulLastRealFrameNs > 0 && ulNowNs > s_ulLastRealFrameNs )
 					{
@@ -11363,7 +11459,7 @@ steamcompmgr_main(int argc, char **argv)
 					const double flLastDeltaNs = ( s_ulLastRealFrameNs > 0 && ulNowNs > s_ulLastRealFrameNs ) ? double( ulNowNs - s_ulLastRealFrameNs ) : s_flRealFrameIntervalNs;
 					s_ulLastRealFrameNs = ulNowNs;
 					int nEffectiveMult = nFrameGenMult;
-					const int nTargetFpsCfg = g_nFrameGenTargetFps.load();
+					const int nTargetFpsCfg = nCurTargetFps;
 					if ( nTargetFpsCfg != 0 )
 					{
 						const float flTargetHz = ( nTargetFpsCfg < 0 )
@@ -11395,23 +11491,15 @@ steamcompmgr_main(int argc, char **argv)
 						nEffectiveMult = 1;
 					s_nFrameGenCycleMult = nEffectiveMult;
 					s_nFrameGenSubframesRemaining = nEffectiveMult - 1;
-					bFrameGenNewRealFrame = ( nEffectiveMult >= 2 );
+					bFrameGenNewRealFrame = true;
 					bFrameGenSynthetic = false;
 					flFrameGenAlpha = ( nEffectiveMult >= 2 ) ? ( 1.0f / float( nEffectiveMult ) ) : 1.0f;
-				}
-				else if ( vblank && !hasRepaint && s_nFrameGenSubframesRemaining > 0 )
-				{
-					const int nStep = ( s_nFrameGenCycleMult - s_nFrameGenSubframesRemaining ) + 1;
-					flFrameGenAlpha = float( std::clamp( nStep, 1, s_nFrameGenCycleMult ) ) / float( s_nFrameGenCycleMult );
-					s_nFrameGenSubframesRemaining--;
-					bFrameGenSynthetic = true;
-					bRepeatFrame = false;
-					bShouldPaint = true;
 				}
 			}
 			else
 			{
 				s_nFrameGenSubframesRemaining = 0;
+				s_nFrameGenDeferredRealVBlanks = 0;
 			}
 
 			if ( bShouldPaint )
@@ -11420,7 +11508,7 @@ steamcompmgr_main(int argc, char **argv)
 				const bool bVblankSyncMode = ( eFlipType == FlipType::Normal );
 				const bool bFlipOffVblank = ( !vblank ) || bFlipAsync || ( !bVblankSyncMode );
 
-				paint_all( pPaintFocus, bFlipAsync, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame );
+				paint_all( pPaintFocus, bFlipAsync, bRepeatFrame, bFrameGenSynthetic, flFrameGenAlpha, bFrameGenNewRealFrame, bFrameGenUseSlotPair, uFrameGenWriteSlot, uFrameGenPrevSlot, uFrameGenCurrSlot, ulFrameGenPrevId, ulFrameGenCurrId );
 
 				if ( bCanFrameGen && ( g_sFrameGenCsvPath || g_sFrameGenStatsJsonPath ) )
 				{
@@ -11428,6 +11516,7 @@ steamcompmgr_main(int argc, char **argv)
 					if ( g_nOutputRefresh > 0 )
 						s_fgTelemetry.SetTargetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
 					const char *pszBeName = GetBackend()->IsSessionBased() ? "drm" : "nested";
+					s_fgTelemetry.RecordSlotPacing( flPacingStepErrMs, flPacingDelayDMs, bPacingRepeat, bUseSlotsPacing );
 					s_fgTelemetry.RecordFlip(
 						ulFlipNowNs,
 						bFrameGenSynthetic,
@@ -11450,7 +11539,7 @@ steamcompmgr_main(int argc, char **argv)
 							if ( s_pFrameGenCsv )
 							{
 								setvbuf( s_pFrameGenCsv, nullptr, _IOLBF, 0 );
-								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum,scene_cut,scene_cut_diff,fallback_frac,mean_conf,flow_mag_p50,flow_mag_p95,flow_mag_p99,synth_skipped,synth_duplicated\n" );
+								fprintf( s_pFrameGenCsv, "timestamp_ns,frame_type,frametime_ms,ema_real_ms,alpha,mfg_mult,vblank_sync,off_vblank,flips_off_vblank_cum,scene_cut,scene_cut_diff,fallback_frac,mean_conf,flow_mag_p50,flow_mag_p95,flow_mag_p99,synth_skipped,synth_duplicated,content_time_error_ms,pacing_delay_d_ms,pacing_repeat,pacing_mode\n" );
 							}
 						}
 						if ( s_pFrameGenCsv )
@@ -11461,12 +11550,12 @@ steamcompmgr_main(int argc, char **argv)
 							const bool bSynthDupNow = bFrameGenSynthetic && ( g_eFrameGenMode.load() == GamescopeFrameGenMode::DUPLICATE || flowSt.scene_cut_triggered );
 							if ( bSynthDupNow )
 								s_fgTelemetry.RecordSyntheticOutcome( 0, 1 );
-							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu,%d,%.5f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%d\n",
+							fprintf( s_pFrameGenCsv, "%llu,%s,%.3f,%.3f,%.3f,%d,%d,%d,%llu,%d,%.5f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%d,%s\n",
 								(unsigned long long)ulFlipNowNs,
 								bFrameGenSynthetic ? "synthetic" : "real",
 								flFtMs,
 								s_flRealFrameIntervalNs / 1e6,
-								bFrameGenSynthetic ? flFrameGenAlpha : 1.0f,
+								flFrameGenAlpha,
 								nFrameGenMult,
 								bVblankSyncMode ? 1 : 0,
 								bFlipOffVblank ? 1 : 0,
@@ -11479,7 +11568,11 @@ steamcompmgr_main(int argc, char **argv)
 								flowSt.flow_mag_p95,
 								flowSt.flow_mag_p99,
 								0,
-								bSynthDupNow ? 1 : 0 );
+								bSynthDupNow ? 1 : 0,
+								flPacingStepErrMs,
+								flPacingDelayDMs,
+								bPacingRepeat ? 1 : 0,
+								bUseSlotsPacing ? "slots" : "legacy" );
 						}
 					}
 				}
@@ -11501,10 +11594,11 @@ steamcompmgr_main(int argc, char **argv)
 		{
 			GetBackend()->OnEndFrame();
 
-			if ( hasRepaint )
+			if ( hasRepaint && !bDeferHasRepaint )
 				s_ulLastContentPaintTime = get_time_in_nanos();
 
-			hasRepaint = false;
+			if ( !bDeferHasRepaint )
+				hasRepaint = false;
 			hasRepaintNonBasePlane = false;
 			nIgnoredOverlayRepaints = 0;
 
