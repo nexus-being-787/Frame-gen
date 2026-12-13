@@ -1233,7 +1233,10 @@ int main(int argc, char **argv)
 	}
 
 	if ( g_eFrameGenMode.load() != GamescopeFrameGenMode::OFF && g_bFrameGenLowLatency )
+	{
 		setenv( "GAMESCOPE_FG_LOW_LATENCY", "1", 0 );
+		setenv( "DXVK_CONFIG", "dxgi.maxFrameLatency = 1; d3d11.maxFrameLatency = 1", 0 );
+	}
 
 	XInitThreads();
 	g_mainThread = pthread_self();

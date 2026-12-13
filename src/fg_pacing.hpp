@@ -45,6 +45,23 @@ struct FgPacingConfig_t
     double flMaxExtrapAlpha     = 1.25;   // Used only under EXTRAPOLATE_LIMITED
     double flMaxCatchupStepRatio = 1.45;  // Cap post-hitch catch-up step to <= 1.45*Tv (prevents big jumps)
     FgLateFramePolicy eLatePolicy = FgLateFramePolicy::HOLD;
+
+    static FgPacingConfig_t LowLatency( double flHz = 60.0 )
+    {
+        FgPacingConfig_t c{};
+        c.flRefreshHz         = flHz;
+        c.flMinDelayMs        = 16.0;
+        c.flMaxDelayMs        = 55.0;
+        c.flJitterGain        = 1.6;
+        c.flSteadyMarginRatio = 0.10;
+        c.flLateBoostStepMs   = 2.5;
+        c.flLateBoostDecayMs  = 0.35;
+        c.flLateBoostMaxMs    = 14.0;
+        c.flMaxSlewUpMs       = 1.25;
+        c.flMaxSlewDownMs     = 0.75;
+        c.eLatePolicy         = FgLateFramePolicy::HOLD;
+        return c;
+    }
 };
 
 struct FgPacedFrame_t
@@ -127,6 +144,22 @@ public:
         }
     }
 
+    // Switch between balanced and low-latency delay/slew bounds without clearing the ring or PLL.
+    void SetLowLatency( bool bLowLatency )
+    {
+        const FgPacingConfig_t preset = bLowLatency ? FgPacingConfig_t::LowLatency( m_cfg.flRefreshHz ) : FgPacingConfig_t{};
+        m_cfg.flMinDelayMs        = preset.flMinDelayMs;
+        m_cfg.flMaxDelayMs        = preset.flMaxDelayMs;
+        m_cfg.flJitterGain        = preset.flJitterGain;
+        m_cfg.flSteadyMarginRatio = preset.flSteadyMarginRatio;
+        m_cfg.flLateBoostStepMs   = preset.flLateBoostStepMs;
+        m_cfg.flLateBoostDecayMs  = preset.flLateBoostDecayMs;
+        m_cfg.flLateBoostMaxMs    = preset.flLateBoostMaxMs;
+        m_cfg.flMaxSlewDownMs     = preset.flMaxSlewDownMs;
+        m_flDelayDMs              = std::clamp( m_flDelayDMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
+        m_flLateBoostMs           = std::min( m_flLateBoostMs, m_cfg.flLateBoostMaxMs );
+    }
+
     // Record arrival of a genuinely new real game frame.
     // Updates the smoothed content timeline (PLL), regularity detector, and ring buffer.
     void OnRealFrameArrival( uint64_t ulFrameId, double flArrivalMs, uint32_t uHistorySlot, bool bSceneCut = false )
@@ -205,8 +238,8 @@ public:
 
         m_uTotalVBlanks++;
 
-        // 1. Adaptive, rate-limited playout delay D (trim steady margin when frame pacing is tight)
-        const double flSteadyMargin = ( 1.0 - 0.85 * m_flRegularity ) * ( m_cfg.flSteadyMarginRatio * m_flVBlankMs );
+        // 1. Adaptive, rate-limited playout delay D
+        const double flSteadyMargin = m_cfg.flSteadyMarginRatio * m_flVBlankMs;
         double flTargetD = m_flEmaDtMs + flSteadyMargin + m_cfg.flJitterGain * m_flJitterMs + m_flLateBoostMs;
 
         // Gentle phase lock on steady streams (>= 1.45*Tv): pull c = v - D onto {0.5, 1.0}*dt grid

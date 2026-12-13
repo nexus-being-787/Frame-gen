@@ -1281,10 +1281,16 @@ static void _update_app_target_refresh_cycle()
 		{
 			const int nDisplayHz = std::max( 30, gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
 			const int nTargetFpsCfg = g_nFrameGenTargetFps.load();
+			const bool bSlotsLowLat = ( g_uFrameGenPacingMode.load() == uint32_t( gamescope::FgPacingMode::SLOTS ) ) && g_bFrameGenLowLatency;
 			if ( nTargetFpsCfg != 0 )
 			{
 				const int nTargetHz = ( nTargetFpsCfg < 0 ) ? nDisplayHz : nTargetFpsCfg;
 				g_nSteamCompMgrTargetFPS = std::max( 30, nTargetHz );
+			}
+			else if ( bSlotsLowLat )
+			{
+				// In slots mode, higher base FPS (e.g. 40-50 FPS) directly cuts both game input lag and slot delay D.
+				g_nSteamCompMgrTargetFPS = std::max( 30, nDisplayHz );
 			}
 			else
 			{
@@ -11347,6 +11353,7 @@ steamcompmgr_main(int argc, char **argv)
 			static gamescope::CFgSlotScheduler s_fgSlotScheduler{};
 			static gamescope::FgSlotDecision_t s_fgLastSlotDecision{};
 			static bool s_bFgSlotSchedulerActive = false;
+			static int s_nLastSlotLowLat = -1;
 			static uint64_t s_ulFgSlotRealSeq = 0;
 			bool bFrameGenSynthetic = false;
 			bool bFrameGenNewRealFrame = false;
@@ -11381,6 +11388,12 @@ steamcompmgr_main(int argc, char **argv)
 				s_bFgSlotSchedulerActive = true;
 				if ( g_nOutputRefresh > 1000 )
 					s_fgSlotScheduler.SetRefreshHz( double( g_nOutputRefresh ) / 1000.0 );
+				const int nCurSlotLowLat = g_bFrameGenLowLatency ? 1 : 0;
+				if ( nCurSlotLowLat != s_nLastSlotLowLat )
+				{
+					s_nLastSlotLowLat = nCurSlotLowLat;
+					s_fgSlotScheduler.SetLowLatency( g_bFrameGenLowLatency );
+				}
 				const uint64_t ulNowNs = get_time_in_nanos();
 				const double flNowMs = double( ulNowNs ) / 1e6;
 				if ( hasRepaint && bShouldPaint )
@@ -11390,6 +11403,14 @@ steamcompmgr_main(int argc, char **argv)
 						const double flDeltaNs = double( ulNowNs - s_ulLastRealFrameNs );
 						if ( flDeltaNs >= 8'000'000.0 && flDeltaNs <= 100'000'000.0 )
 							s_flRealFrameIntervalNs = 0.80 * s_flRealFrameIntervalNs + 0.20 * flDeltaNs;
+						if ( g_bFrameGenLowLatency )
+						{
+							const float flDispMs = ( g_nOutputRefresh > 1000 ) ? ( 1'000'000.0f / float( g_nOutputRefresh ) ) : 16.6667f;
+							const float flClientRenderMs = std::clamp( float( flDeltaNs / 1e6 ) - g_flLastFrameGenFlowMs.load() - g_flLastFrameGenWarpMs.load(), 1.0f, flDispMs * float( nFrameGenMult ) );
+							s_fgJitPacer.RecordClientRenderMs( flClientRenderMs );
+							const float flJitDelayMs = s_fgJitPacer.ComputeJitDelayMs( flDispMs, nFrameGenMult );
+							FgTelemetryRecordJitLatency( flJitDelayMs + flDispMs, s_fgJitPacer.flEmaClientFrameMs, flJitDelayMs );
+						}
 					}
 					s_ulLastRealFrameNs = ulNowNs;
 					const bool bSceneCut = g_bFrameGenSceneCutPending.exchange( false );
@@ -11440,6 +11461,7 @@ steamcompmgr_main(int argc, char **argv)
 					s_fgSlotScheduler.Reset( resetCfg );
 					s_fgLastSlotDecision = {};
 					s_bFgSlotSchedulerActive = false;
+					s_nLastSlotLowLat = -1;
 				}
 				// Anti-stutter monotonic cadence: if a sub-frame / real anchor (alpha=1.0) is still pending,
 				// emit it BEFORE consuming an early hasRepaint (preserving hasRepaint for the next VBlank,
@@ -11530,6 +11552,7 @@ steamcompmgr_main(int argc, char **argv)
 					s_fgSlotScheduler.Reset( resetCfg );
 					s_fgLastSlotDecision = {};
 					s_bFgSlotSchedulerActive = false;
+					s_nLastSlotLowLat = -1;
 				}
 				s_nFrameGenSubframesRemaining = 0;
 				s_nFrameGenDeferredRealVBlanks = 0;

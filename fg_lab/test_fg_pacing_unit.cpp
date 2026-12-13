@@ -167,6 +167,42 @@ int main()
     TestSteadyAndRegularityDetector();
     TestSceneCutAndLatePolicies();
     TestHitchRecoveryKeepsGenerating();
-    std::printf( "[test_fg_pacing_unit] PASS: all fg_pacing.hpp PLL, rate-limited D, scene-cut, late-policy, and hitch unit tests passed.\n" );
+    // 6. LowLatency preset reduces playout delay D on 45 FPS base with zero repeats
+    {
+        gamescope::CFgSlotScheduler defSch( gamescope::FgPacingConfig_t{} );
+        gamescope::CFgSlotScheduler lowSch( gamescope::FgPacingConfig_t{} );
+        lowSch.SetLowLatency( true );
+        double flDefSum = 0.0, flLowSum = 0.0;
+        int nSamples = 0, nLowRepeats = 0;
+        const double flTv = 1000.0 / 60.0;
+        const double flDt45 = 1000.0 / 45.0;
+        uint64_t ulId = 0;
+        double flNextArr = 2.0;
+        for ( int v = 0; v < 240; v++ )
+        {
+            const double flV = double( v ) * flTv;
+            while ( flNextArr <= flV )
+            {
+                defSch.OnRealFrameArrival( ulId, flNextArr, uint32_t( ulId % 8u ), false );
+                lowSch.OnRealFrameArrival( ulId, flNextArr, uint32_t( ulId % 8u ), false );
+                ulId++;
+                flNextArr += flDt45;
+            }
+            auto dDef = defSch.StepVBlank( flV );
+            auto dLow = lowSch.StepVBlank( flV );
+            if ( v >= 40 && dDef.bValid && dLow.bValid )
+            {
+                flDefSum += dDef.flDelayDMs;
+                flLowSum += dLow.flDelayDMs;
+                if ( dLow.bRepeat ) nLowRepeats++;
+                nSamples++;
+            }
+        }
+        CHECK( nSamples > 100 );
+        CHECK( nLowRepeats == 0 );
+        CHECK( ( flLowSum / double( nSamples ) ) < ( flDefSum / double( nSamples ) ) - 2.0 );
+    }
+
+    std::printf( "[test_fg_pacing_unit] PASS: all fg_pacing.hpp PLL, rate-limited D, low-latency, scene-cut, late-policy, and hitch unit tests passed.\n" );
     return 0;
 }
