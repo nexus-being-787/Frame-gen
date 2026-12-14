@@ -1281,19 +1281,15 @@ static void _update_app_target_refresh_cycle()
 		{
 			const int nDisplayHz = std::max( 30, gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
 			const int nTargetFpsCfg = g_nFrameGenTargetFps.load();
-			const bool bSlotsLowLat = ( g_uFrameGenPacingMode.load() == uint32_t( gamescope::FgPacingMode::SLOTS ) ) && g_bFrameGenLowLatency;
 			if ( nTargetFpsCfg != 0 )
 			{
 				const int nTargetHz = ( nTargetFpsCfg < 0 ) ? nDisplayHz : nTargetFpsCfg;
 				g_nSteamCompMgrTargetFPS = std::max( 30, nTargetHz );
 			}
-			else if ( bSlotsLowLat )
-			{
-				// In slots mode, higher base FPS (e.g. 40-50 FPS) directly cuts both game input lag and slot delay D.
-				g_nSteamCompMgrTargetFPS = std::max( 30, nDisplayHz );
-			}
 			else
 			{
+				// Lock base game rate to an exact integer divisor (e.g. 60 Hz / 2 = 30 FPS)
+				// so slots low-latency mode never hits 40-45 FPS vs 60 Hz beat judder (16ms <-> 36ms square wave).
 				const int nMult = std::clamp( g_nFrameGenMultiplier.load(), 2, 4 );
 				g_nSteamCompMgrTargetFPS = std::max( 15, nDisplayHz / nMult );
 			}
