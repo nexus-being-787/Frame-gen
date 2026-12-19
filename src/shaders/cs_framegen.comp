@@ -389,9 +389,10 @@ void main()
     }
 
     vec3 motionComp = mix(mix(clampedPrev, warpedCurr, u_alpha), occlSafe, occlHealWeight);
-    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh || warpErr > u_p.fallback_warp_err)
+    float fbSnap    = smoothstep(u_p.fallback_warp_err * 0.75, u_p.fallback_warp_err * 1.15, warpErr);
+    vec3 fallback   = (abs(currLuma - prevLuma) > u_sceneCutThresh)
         ? currColor
-        : mix(prevColor, currColor, u_alpha);
+        : mix(mix(prevColor, currColor, u_alpha), currColor, fbSnap);
 
     vec3 interpColor = mix(fallback, motionComp, totalConf);
     if (u_hudMask.z > 0.0 && u_hudMask.w > 0.0 &&

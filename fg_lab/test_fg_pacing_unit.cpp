@@ -203,6 +203,34 @@ int main()
         CHECK( ( flLowSum / double( nSamples ) ) < ( flDefSum / double( nSamples ) ) - 2.0 );
     }
 
+    // 7. Delay deadband holds D flat under small arrival jitter (no slow->fast sine-wave surging)
+    {
+        gamescope::CFgSlotScheduler sch( gamescope::FgPacingConfig_t::LowLatency( 60.0 ) );
+        const double flTv = 1000.0 / 60.0;
+        const double flDt = 1000.0 / 30.0;
+        uint64_t ulId = 0;
+        double flNextArr = 2.0;
+        double flMinD = 1e9, flMaxD = 0.0;
+        for ( int v = 0; v < 240; v++ )
+        {
+            const double flV = double( v ) * flTv;
+            while ( flNextArr <= flV )
+            {
+                const double flJitter = ( ( ulId & 1u ) ? 0.6 : -0.6 );
+                sch.OnRealFrameArrival( ulId, flNextArr + flJitter, uint32_t( ulId % 8u ), false );
+                ulId++;
+                flNextArr += flDt;
+            }
+            auto dec = sch.StepVBlank( flV );
+            if ( v >= 80 && dec.bValid )
+            {
+                flMinD = std::min( flMinD, dec.flDelayDMs );
+                flMaxD = std::max( flMaxD, dec.flDelayDMs );
+            }
+        }
+        CHECK( ( flMaxD - flMinD ) < 0.01 );
+    }
+
     std::printf( "[test_fg_pacing_unit] PASS: all fg_pacing.hpp PLL, rate-limited D, low-latency, scene-cut, late-policy, and hitch unit tests passed.\n" );
     return 0;
 }

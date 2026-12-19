@@ -90,7 +90,10 @@ def verify_source_invariants() -> None:
         "src/rendervulkan.cpp must route arrival VBlanks with !bEmitMidpointNow to delayed slot history (never leak pGameTex)"
     assert "frameInfo->flFrameGenAlpha <= 0.01f" in rv and "uPrev2Idx != uNextIdx" in rv, \
         "src/rendervulkan.cpp missing alpha<=0.01 passthrough or uPrev2Idx!=uNextIdx hazard guard"
-    print("[PASS] Source invariants verified (8-slot ring buffer, delayed-slot anchor lock, s_samplers[5] anti-flicker, 7x7 DP4a attention, dynamic MFG, slot pacing + telemetry)")
+    assert "bTemporalPriorValid" in rv, "src/rendervulkan.cpp missing consecutive-pair temporal prior / prevFlow validity check"
+    assert "fbSnap" in s32 and "fbSnap" in s16, "warp shaders missing smooth fallback transition (fbSnap)"
+    assert "flDelayDeadbandMs" in (REPO_ROOT / "src" / "fg_pacing.hpp").read_text(), "src/fg_pacing.hpp missing delay deadband lock"
+    print("[PASS] Source invariants verified (8-slot ring buffer, delayed-slot anchor lock, deadband D, consecutive prevFlow, smooth fallback, 7x7 DP4a, dynamic MFG)")
 
 
 def run_cpp_unit_tests() -> None:

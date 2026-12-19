@@ -40,8 +40,9 @@ struct FgPacingConfig_t
     double flLateBoostStepMs    = 3.0;    // Reactive D boost on late VBlank
     double flLateBoostDecayMs   = 0.35;   // Per-VBlank decay of reactive late boost
     double flLateBoostMaxMs     = 24.0;   // Cap on reactive late boost
-    double flMaxSlewUpMs        = 1.25;   // Max +delta D per VBlank (bounds step distortion)
-    double flMaxSlewDownMs      = 0.50;   // Max -delta D per VBlank (smooth latency recovery)
+    double flMaxSlewUpMs        = 0.85;   // Max +delta D per VBlank (bounds step distortion <= ~5%)
+    double flMaxSlewDownMs      = 0.35;   // Max -delta D per VBlank (smooth latency recovery without speed surges)
+    double flDelayDeadbandMs    = 2.50;   // Hysteresis deadband: hold D flat when |targetD - D| <= deadband
     double flMaxExtrapAlpha     = 1.25;   // Used only under EXTRAPOLATE_LIMITED
     double flMaxCatchupStepRatio = 1.45;  // Cap post-hitch catch-up step to <= 1.45*Tv (prevents big jumps)
     FgLateFramePolicy eLatePolicy = FgLateFramePolicy::HOLD;
@@ -57,8 +58,9 @@ struct FgPacingConfig_t
         c.flLateBoostStepMs   = 2.5;
         c.flLateBoostDecayMs  = 0.35;
         c.flLateBoostMaxMs    = 14.0;
-        c.flMaxSlewUpMs       = 1.25;
-        c.flMaxSlewDownMs     = 0.75;
+        c.flMaxSlewUpMs       = 0.75;
+        c.flMaxSlewDownMs     = 0.35;
+        c.flDelayDeadbandMs   = 2.50;
         c.eLatePolicy         = FgLateFramePolicy::HOLD;
         return c;
     }
@@ -155,7 +157,9 @@ public:
         m_cfg.flLateBoostStepMs   = preset.flLateBoostStepMs;
         m_cfg.flLateBoostDecayMs  = preset.flLateBoostDecayMs;
         m_cfg.flLateBoostMaxMs    = preset.flLateBoostMaxMs;
+        m_cfg.flMaxSlewUpMs       = preset.flMaxSlewUpMs;
         m_cfg.flMaxSlewDownMs     = preset.flMaxSlewDownMs;
+        m_cfg.flDelayDeadbandMs   = preset.flDelayDeadbandMs;
         m_flDelayDMs              = std::clamp( m_flDelayDMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
         m_flLateBoostMs           = std::min( m_flLateBoostMs, m_cfg.flLateBoostMaxMs );
     }
@@ -255,10 +259,15 @@ public:
         flTargetD = std::clamp( flTargetD, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
 
         const double flDeltaD = flTargetD - m_flDelayDMs;
-        if ( flDeltaD > 0.0 )
-            m_flDelayDMs += std::min( flDeltaD, m_cfg.flMaxSlewUpMs );
-        else
-            m_flDelayDMs += std::max( flDeltaD, -m_cfg.flMaxSlewDownMs );
+        // Deadband hysteresis: prevent tiny jitter oscillations from slewing D up & down
+        // (which causes visible slow->fast speed waves in-game).
+        if ( std::fabs( flDeltaD ) > m_cfg.flDelayDeadbandMs || m_flLateBoostMs > 0.5 )
+        {
+            if ( flDeltaD > 0.0 )
+                m_flDelayDMs += std::min( flDeltaD, m_cfg.flMaxSlewUpMs );
+            else
+                m_flDelayDMs += std::max( flDeltaD, -m_cfg.flMaxSlewDownMs );
+        }
         m_flDelayDMs = std::clamp( m_flDelayDMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
 
         // 2. Target content time c = v - D (strictly monotonic + bounded post-hitch catch-up)

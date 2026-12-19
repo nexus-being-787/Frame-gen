@@ -3707,8 +3707,11 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, bool bFrameGen
 		return;
 	}
 
-	// Notify MangoApp of every displayed FrameGen frame so the FPS/frametime HUD shows true 60 FPS output!
-	if ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF && frameInfo.bFrameGenSynthetic )
+	// Notify MangoApp of every displayed FrameGen frame exactly once (no double-count on arrival VBlanks
+	// and no missed delayed anchor frames in slots mode) so the HUD shows true 60 FPS output.
+	if ( frameInfo.eFrameGenMode != GamescopeFrameGenMode::OFF &&
+	     !frameInfo.bFrameGenNewRealFrame &&
+	     ( frameInfo.bFrameGenSynthetic || frameInfo.bFrameGenUseSlotPair ) )
 		pFocus->ulBasePlaneCommitID++;
 
 	// A torn frame can be replaced before the next vblank pass reports it.

@@ -1735,6 +1735,12 @@ void CVulkanCmdBuffer::clearState()
 	for (auto& sampler : m_samplerState)
 		sampler = {};
 
+	for (auto& lut : m_shaperLut)
+		lut = nullptr;
+
+	for (auto& lut : m_lut3D)
+		lut = nullptr;
+
 	m_target = nullptr;
 	m_auxTarget = nullptr;
 	m_useSrgb.reset();
@@ -5743,11 +5749,13 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 				pFlowCmd->bindTexture( 5, g_output.frameGenLuma16[ uFlowPrevIdx ] ); pFlowCmd->setTextureSrgb( 5, false ); pFlowCmd->setSamplerUnnormalized( 5, false ); pFlowCmd->setSamplerNearest( 5, false );
 				pFlowCmd->bindTexture( 6, g_output.frameGenLuma16[ uFlowCurrIdx ] ); pFlowCmd->setTextureSrgb( 6, false ); pFlowCmd->setSamplerUnnormalized( 6, false ); pFlowCmd->setSamplerNearest( 6, false );
 				for ( uint32_t i = 7; i < VKR_SAMPLER_SLOTS; i++ ) pFlowCmd->bindTexture( i, nullptr );
-				pFlowCmd->uploadConstants<FrameGenFlowPushData_t>( uFlowW, uFlowH, uGameW, uGameH, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uFlowDiv, g_output.bFrameGenFlowValid ? 1u : 0u );
+				const bool bTemporalPriorValid = g_output.bFrameGenFlowValid &&
+					( !frameInfo->bFrameGenUseSlotPair || g_output.ulFrameGenFlowCurrId == frameInfo->ulFrameGenPrevId );
+				pFlowCmd->uploadConstants<FrameGenFlowPushData_t>( uFlowW, uFlowH, uGameW, uGameH, g_flFrameGenSceneCut, g_flFrameGenFlowScale, uFlowDiv, bTemporalPriorValid ? 1u : 0u );
 				pFlowCmd->dispatch( div_roundup( uFlowW, 8 ), div_roundup( uFlowH, 8 ) );
 				pFlowCmd->bindAuxTarget( nullptr );
 
-				g_output.bFrameGenPrevFlowValid = g_output.bFrameGenFlowValid;
+				g_output.bFrameGenPrevFlowValid = bTemporalPriorValid;
 				g_output.nFrameGenFlowIdx = uDstFlowIdx;
 				g_output.ulFrameGenFlowEpoch = g_output.ulFrameGenHistoryEpoch;
 				g_output.ulFrameGenFlowPrevId = frameInfo->bFrameGenUseSlotPair ? frameInfo->ulFrameGenPrevId : UINT64_MAX;
