@@ -43,6 +43,7 @@ struct FgPacingConfig_t
     double flMaxSlewUpMs        = 0.85;   // Max +delta D per VBlank (bounds step distortion <= ~5%)
     double flMaxSlewDownMs      = 0.35;   // Max -delta D per VBlank (smooth latency recovery without speed surges)
     double flDelayDeadbandMs    = 2.50;   // Hysteresis deadband: hold D flat when |targetD - D| <= deadband
+    double flVBlankAlignedDiscount = 0.0; // Fraction of Tv subtracted from ema_dt when regular & VBlank-aligned
     double flMaxExtrapAlpha     = 1.25;   // Used only under EXTRAPOLATE_LIMITED
     double flMaxCatchupStepRatio = 1.45;  // Cap post-hitch catch-up step to <= 1.45*Tv (prevents big jumps)
     FgLateFramePolicy eLatePolicy = FgLateFramePolicy::HOLD;
@@ -61,6 +62,7 @@ struct FgPacingConfig_t
         c.flMaxSlewUpMs       = 0.75;
         c.flMaxSlewDownMs     = 0.35;
         c.flDelayDeadbandMs   = 2.50;
+        c.flVBlankAlignedDiscount = 0.75;
         c.eLatePolicy         = FgLateFramePolicy::HOLD;
         return c;
     }
@@ -122,7 +124,8 @@ public:
         m_flJitterMs = 0.0;
         m_flRegularity = 1.0;
 
-        m_flDelayDMs = std::clamp( m_flEmaDtMs + m_cfg.flSteadyMarginRatio * m_flVBlankMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
+        const double flInitBaseD = std::max( m_flEmaDtMs - m_cfg.flVBlankAlignedDiscount * m_flVBlankMs, m_flVBlankMs );
+        m_flDelayDMs = std::clamp( flInitBaseD + m_cfg.flSteadyMarginRatio * m_flVBlankMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
         m_flLateBoostMs = 0.0;
 
         m_bHasLastOutput = false;
@@ -159,7 +162,8 @@ public:
         m_cfg.flLateBoostMaxMs    = preset.flLateBoostMaxMs;
         m_cfg.flMaxSlewUpMs       = preset.flMaxSlewUpMs;
         m_cfg.flMaxSlewDownMs     = preset.flMaxSlewDownMs;
-        m_cfg.flDelayDeadbandMs   = preset.flDelayDeadbandMs;
+        m_cfg.flDelayDeadbandMs       = preset.flDelayDeadbandMs;
+        m_cfg.flVBlankAlignedDiscount = preset.flVBlankAlignedDiscount;
         m_flDelayDMs              = std::clamp( m_flDelayDMs, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );
         m_flLateBoostMs           = std::min( m_flLateBoostMs, m_cfg.flLateBoostMaxMs );
     }
@@ -242,9 +246,11 @@ public:
 
         m_uTotalVBlanks++;
 
-        // 1. Adaptive, rate-limited playout delay D
+        // 1. Adaptive, rate-limited playout delay D (VBlank-aligned discount slashes ~16ms latency when steady)
         const double flSteadyMargin = m_cfg.flSteadyMarginRatio * m_flVBlankMs;
-        double flTargetD = m_flEmaDtMs + flSteadyMargin + m_cfg.flJitterGain * m_flJitterMs + m_flLateBoostMs;
+        const double flAlignedDiscount = m_cfg.flVBlankAlignedDiscount * m_flRegularity * m_flVBlankMs;
+        const double flBaseD = std::max( m_flEmaDtMs - flAlignedDiscount, m_flVBlankMs );
+        double flTargetD = flBaseD + flSteadyMargin + m_cfg.flJitterGain * m_flJitterMs + m_flLateBoostMs;
 
         // Gentle phase lock on steady streams (>= 1.45*Tv): pull c = v - D onto {0.5, 1.0}*dt grid
         // so alternating VBlanks land on clean unmodified anchors & ~0.5 midpoints instead of 0.24/0.74 double-warps.
@@ -253,7 +259,7 @@ public:
             const FgPacedFrame_t &newestRef = Newest();
             const double flHalfDt = 0.5 * std::max( m_flEmaDtMs, 1.0 );
             const double flPhaseErr = std::remainder( ( flVBlankMs - flTargetD ) - newestRef.flContentMs, flHalfDt );
-            const double flSafeMinD = std::max( m_cfg.flMinDelayMs, m_flEmaDtMs - 0.10 * m_flVBlankMs );
+            const double flSafeMinD = std::max( m_cfg.flMinDelayMs, flBaseD - 0.10 * m_flVBlankMs );
             flTargetD = std::max( flTargetD + std::clamp( flPhaseErr * 0.5, -0.35 * flHalfDt, 0.35 * flHalfDt ), flSafeMinD );
         }
         flTargetD = std::clamp( flTargetD, m_cfg.flMinDelayMs, m_cfg.flMaxDelayMs );

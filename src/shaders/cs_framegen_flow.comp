@@ -248,13 +248,17 @@ void main()
     vec2 hFinal = bestProp * 0.5 * invL0;
     vec2 uv0F = uv - hFinal;
     vec2 uv1F = uv + hFinal;
-    bool oobFlow = any(lessThan(uv0F, vec2(0.0))) || any(greaterThan(uv0F, vec2(1.0))) ||
-                   any(lessThan(uv1F, vec2(0.0))) || any(greaterThan(uv1F, vec2(1.0)));
+    bool oob0 = any(lessThan(uv0F, vec2(0.0))) || any(greaterThan(uv0F, vec2(1.0)));
+    bool oob1 = any(lessThan(uv1F, vec2(0.0))) || any(greaterThan(uv1F, vec2(1.0)));
+    bool oobBoth = oob0 && oob1;
+    bool oobOne  = (oob0 != oob1);
     float symLumaErr = abs(fetchLumaLinear0(0, uv0F) - fetchLumaLinear0(1, uv1F));
     float symErr = max(pointCost(fetchLevelExact(0, 0, uv0F), fetchLevelExact(0, 1, uv1F)), symLumaErr * 2.5);
 
-    float occlusion = oobFlow ? 1.0 : clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0);
-    float confidence = oobFlow ? 0.0 : (1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr));
+    // Single-sided OOB on fast camera turns: keep moderate confidence (0.75) so Pass 2's
+    // single-sided in-bounds warp renders the border at t = u_alpha instead of snapping to currColor.
+    float occlusion = oobBoth ? 1.0 : (oobOne ? 0.45 : clamp(smoothstep(u_p.occl_err_lo, u_p.occl_err_hi, symErr) + u_p.occl_div_weight * smoothstep(u_p.div_lo, u_p.div_hi, divFlow), 0.0, 1.0));
+    float confidence = oobBoth ? 0.0 : (oobOne ? 0.75 : (1.0 - smoothstep(u_p.conf_err_lo, u_p.conf_err_hi, symErr)));
 
     vec2 flowFullPx = bestProp * float(u_flowDiv);
     imageStore(dst, ivec2(pos), vec4(flowFullPx.x, flowFullPx.y, confidence, occlusion));

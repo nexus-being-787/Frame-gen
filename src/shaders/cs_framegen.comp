@@ -115,6 +115,12 @@ vec4 sampleBestOf4Flow(vec2 uv, vec2 invSize, float alpha)
     if (max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))) < u_p.best4_early_out_sq)
         return textureLod(s_samplers[2], uv, 0.0);
 
+    vec4 bilerp = textureLod(s_samplers[2], uv, 0.0);
+    vec2 fb = bilerp.xy * invSize;
+    float bl0 = luma(textureLod(s_samplers[0], clamp(uv - fb * alpha, 0.0, 1.0), 0.0).rgb);
+    float bl1 = luma(textureLod(s_samplers[1], clamp(uv + fb * (1.0 - alpha), 0.0, 1.0), 0.0).rgb);
+    float bilerpErr = abs(bl0 - bl1) + (1.0 - bilerp.z) * 0.05;
+
     vec4 best = cands[0];
     float bestErr = 1e9;
     for (int i = 0; i < 4; i++)
@@ -125,7 +131,10 @@ vec4 sampleBestOf4Flow(vec2 uv, vec2 invSize, float alpha)
         float err = abs(l0 - l1) + (1.0 - cands[i].z) * 0.05;
         if (err < bestErr) { bestErr = err; best = cands[i]; }
     }
-    return best;
+    // Soft-margin switch: snap to crisp corner only when it genuinely beats bilinear flow,
+    // eliminating speckled micro-tearing where two flow corners tie on noisy textures.
+    float sharpW = smoothstep(0.015, 0.06, bilerpErr - bestErr);
+    return mix(bilerp, best, sharpW);
 }
 
 vec3 hsv2rgb(vec3 c)
@@ -320,13 +329,20 @@ void main()
     vec2 dispCurr = flowPx * (1.0 - u_alpha) - quadTerm;
     vec2 uvPrevRaw = uv - dispPrev * invSize;
     vec2 uvCurrRaw = uv + dispCurr * invSize;
-    bool oobWarp = any(lessThan(uvPrevRaw, vec2(0.0))) || any(greaterThan(uvPrevRaw, vec2(1.0))) ||
-                   any(lessThan(uvCurrRaw, vec2(0.0))) || any(greaterThan(uvCurrRaw, vec2(1.0)));
+    bool oobPrev = any(lessThan(uvPrevRaw, vec2(0.0))) || any(greaterThan(uvPrevRaw, vec2(1.0)));
+    bool oobCurr = any(lessThan(uvCurrRaw, vec2(0.0))) || any(greaterThan(uvCurrRaw, vec2(1.0)));
+    bool oobWarp = oobPrev && oobCurr;
     vec2 uvPrev = clamp(uvPrevRaw, vec2(0.0), vec2(1.0));
     vec2 uvCurr = clamp(uvCurrRaw, vec2(0.0), vec2(1.0));
 
     vec3 warpedPrev = textureLod(s_samplers[0], uvPrev, 0.0).rgb;
     vec3 warpedCurr = textureLod(s_samplers[1], uvCurr, 0.0).rgb;
+    // Single-sided OOB during fast camera turns: use the in-bounds warped side (already at t = u_alpha)
+    // instead of falling back to unwarped currColor (t = 1.0), eliminating screen-border turning tear seams.
+    if (oobPrev && !oobCurr)
+        warpedPrev = warpedCurr;
+    else if (oobCurr && !oobPrev)
+        warpedCurr = warpedPrev;
 
     // Single shared 4-neighbor cross reused for YCoCg anti-ghosting, HUD protection, and RCAS-lite
     vec3 nL, nR, nU, nD;

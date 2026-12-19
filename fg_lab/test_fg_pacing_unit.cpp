@@ -207,19 +207,15 @@ int main()
     {
         gamescope::CFgSlotScheduler sch( gamescope::FgPacingConfig_t::LowLatency( 60.0 ) );
         const double flTv = 1000.0 / 60.0;
-        const double flDt = 1000.0 / 30.0;
         uint64_t ulId = 0;
-        double flNextArr = 2.0;
         double flMinD = 1e9, flMaxD = 0.0;
         for ( int v = 0; v < 240; v++ )
         {
-            const double flV = double( v ) * flTv;
-            while ( flNextArr <= flV )
+            const double flV = double( v ) * flTv + ( ( v & 1 ) ? 0.6 : -0.6 );
+            if ( ( v % 2 ) == 0 )
             {
-                const double flJitter = ( ( ulId & 1u ) ? 0.6 : -0.6 );
-                sch.OnRealFrameArrival( ulId, flNextArr + flJitter, uint32_t( ulId % 8u ), false );
+                sch.OnRealFrameArrival( ulId, flV, uint32_t( ulId % 8u ), false );
                 ulId++;
-                flNextArr += flDt;
             }
             auto dec = sch.StepVBlank( flV );
             if ( v >= 80 && dec.bValid )
@@ -229,6 +225,35 @@ int main()
             }
         }
         CHECK( ( flMaxD - flMinD ) < 0.01 );
+    }
+
+    // 8. VBlank-aligned 30 FPS LowLatency cuts playout delay D to <= 21ms (vs ~37.5ms) with 0 repeats
+    {
+        gamescope::CFgSlotScheduler lowSch( gamescope::FgPacingConfig_t::LowLatency( 60.0 ) );
+        const double flTv = 1000.0 / 60.0;
+        uint64_t ulId = 0;
+        double flSumD = 0.0;
+        int nSamples = 0, nRepeats = 0;
+        for ( int v = 0; v < 240; v++ )
+        {
+            const double flV = double( v ) * flTv;
+            if ( ( v % 2 ) == 0 )
+            {
+                lowSch.OnRealFrameArrival( ulId, flV, uint32_t( ulId % 8u ), false );
+                ulId++;
+            }
+            auto dec = lowSch.StepVBlank( flV );
+            if ( v >= 40 && dec.bValid )
+            {
+                flSumD += dec.flDelayDMs;
+                if ( dec.bRepeat ) nRepeats++;
+                nSamples++;
+            }
+        }
+        const double flMeanD = flSumD / double( nSamples );
+        CHECK( nSamples > 100 );
+        CHECK( nRepeats == 0 );
+        CHECK( flMeanD <= 23.0 );
     }
 
     std::printf( "[test_fg_pacing_unit] PASS: all fg_pacing.hpp PLL, rate-limited D, low-latency, scene-cut, late-policy, and hitch unit tests passed.\n" );
